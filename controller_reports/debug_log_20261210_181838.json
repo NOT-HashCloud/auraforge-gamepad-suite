@@ -1,0 +1,984 @@
+{
+  "generated_at": "2026-12-10T18:18:38",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+  "frozen": false,
+  "snapshot": {
+    "connected": true,
+    "controller_count": 1,
+    "active_idx": 0,
+    "controller_list": [
+      "[1] DualSense Wireless Controller"
+    ],
+    "session": {
+      "name": "DualSense Wireless Controller",
+      "family": "PS5",
+      "bus": "BT",
+      "guid": "030057564c050000e60c000000006800",
+      "vid_pid": "054C:0CE6",
+      "board_revision": "BDM-050",
+      "firmware": "0x0110002A",
+      "fw_build_date": "Jul  4 2025 10:10:32",
+      "serial": "14:3A:9A:AE:AD:A1",
+      "auth_status": "PASS",
+      "auth_verdict": "Official Sony DualSense (PS5) [BDM-050 | FW 0x110002A] (054C:0CE6)",
+      "direct_hid": true,
+      "hid_status": "Direct HID Active (BT 0x31)",
+      "power": "85% (Discharging)",
+      "rumble_code": "UNTESTED",
+      "rumble_short": "Untested",
+      "recommended_deadzone_pct": 3,
+      "disconnect_events": 0,
+      "calibrating": false,
+      "calib_remaining": 0.0,
+      "last_report_path": "C:\\Users\\FK\\Desktop\\ControllerLab\\controller_reports\\report_20261210_181838.html",
+      "auto": {
+        "active": false,
+        "completed": false,
+        "mode": "MANUAL",
+        "stage_id": "",
+        "stage_title": "",
+        "step_num": 1,
+        "total_steps": 0,
+        "prompt": ""
+      },
+      "axes": [
+        {
+          "index": 0,
+          "label": "LX",
+          "is_trigger": false,
+          "current": 0.0039,
+          "min_val": 0.0,
+          "max_val": 0.004,
+          "drift_pct": 0.0,
+          "jitter_pct": 0.0,
+          "span_pct": 0.2,
+          "full_hit": false,
+          "unique_steps": 1,
+          "bits": 0.0,
+          "status": "WARN"
+        },
+        {
+          "index": 1,
+          "label": "LY",
+          "is_trigger": false,
+          "current": 0.0353,
+          "min_val": 0.0,
+          "max_val": 0.035,
+          "drift_pct": 0.0,
+          "jitter_pct": 0.0,
+          "span_pct": 1.8,
+          "full_hit": false,
+          "unique_steps": 1,
+          "bits": 0.0,
+          "status": "WARN"
+        },
+        {
+          "index": 2,
+          "label": "RX",
+          "is_trigger": false,
+          "current": -0.0039,
+          "min_val": -0.004,
+          "max_val": 0.0,
+          "drift_pct": 0.0,
+          "jitter_pct": 0.0,
+          "span_pct": 0.2,
+          "full_hit": false,
+          "unique_steps": 1,
+          "bits": 0.0,
+          "status": "WARN"
+        },
+        {
+          "index": 3,
+          "label": "RY",
+          "is_trigger": false,
+          "current": 0.0117,
+          "min_val": 0.0,
+          "max_val": 0.012,
+          "drift_pct": 0.0,
+          "jitter_pct": 0.0,
+          "span_pct": 0.6,
+          "full_hit": false,
+          "unique_steps": 1,
+          "bits": 0.0,
+          "status": "WARN"
+        },
+        {
+          "index": 4,
+          "label": "L2",
+          "is_trigger": true,
+          "current": -1.0,
+          "min_val": -1.0,
+          "max_val": -1.0,
+          "drift_pct": 0.0,
+          "jitter_pct": 0.0,
+          "span_pct": 0.0,
+          "full_hit": false,
+          "unique_steps": 1,
+          "bits": 0.0,
+          "status": "WARN"
+        },
+        {
+          "index": 5,
+          "label": "R2",
+          "is_trigger": true,
+          "current": -1.0,
+          "min_val": -1.0,
+          "max_val": -1.0,
+          "drift_pct": 0.0,
+          "jitter_pct": 0.0,
+          "span_pct": 0.0,
+          "full_hit": false,
+          "unique_steps": 1,
+          "bits": 0.0,
+          "status": "WARN"
+        }
+      ],
+      "sticks": [
+        {
+          "name": "Left Stick",
+          "x": 0.0039,
+          "y": 0.0353,
+          "sectors": 0,
+          "err_pct": null,
+          "bins": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "trace": [
+            [
+              0.004,
+              0.035
+            ]
+          ]
+        },
+        {
+          "name": "Right Stick",
+          "x": -0.0039,
+          "y": 0.0117,
+          "sectors": 0,
+          "err_pct": null,
+          "bins": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "trace": [
+            [
+              -0.004,
+              0.012
+            ]
+          ]
+        }
+      ],
+      "buttons": [
+        {
+          "index": 0,
+          "label": "Cross",
+          "display": "B0 Cross",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 1,
+          "label": "Circle",
+          "display": "B1 Circle",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 2,
+          "label": "Square",
+          "display": "B2 Square",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 3,
+          "label": "Triangle",
+          "display": "B3 Triangle",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 4,
+          "label": "Create",
+          "display": "B4 Create",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 5,
+          "label": "PS",
+          "display": "B5 PS",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 6,
+          "label": "Options",
+          "display": "B6 Options",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 7,
+          "label": "L3",
+          "display": "B7 L3",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 8,
+          "label": "R3",
+          "display": "B8 R3",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 9,
+          "label": "L1",
+          "display": "B9 L1",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 10,
+          "label": "R1",
+          "display": "B10 R1",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 11,
+          "label": "D-Up",
+          "display": "B11 D-Up",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 12,
+          "label": "D-Down",
+          "display": "B12 D-Down",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 13,
+          "label": "D-Left",
+          "display": "B13 D-Left",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 14,
+          "label": "D-Right",
+          "display": "B14 D-Right",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 15,
+          "label": "TouchClk",
+          "display": "B15 TouchClk",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        },
+        {
+          "index": 16,
+          "label": "MicMute",
+          "display": "B16 MicMute",
+          "pressed": false,
+          "count": 0,
+          "chatter": 0,
+          "min_hold_ms": 0.0,
+          "fastest_gap": "Clean",
+          "stuck": false,
+          "dead": false,
+          "status": "WARN"
+        }
+      ],
+      "hats": [],
+      "touchpad": {
+        "supported": true,
+        "quadrants": [],
+        "max_fingers": 0,
+        "downs": 0,
+        "moves": 0,
+        "span_x": 0.0,
+        "span_y": 0.0,
+        "fingers": [],
+        "trail": []
+      },
+      "motion": {
+        "gyro_ok": true,
+        "accel_ok": true,
+        "source": "Direct HID (Calibrated)",
+        "gx": 0.001,
+        "gy": 0.003,
+        "gz": -0.002,
+        "ax": -0.15,
+        "ay": 9.99,
+        "az": 1.9,
+        "pitch": -10.8,
+        "roll": -0.8,
+        "drift_dps": 0.0,
+        "peak_dps": 2.1,
+        "verified": false,
+        "status": "WARN"
+      },
+      "polling": {
+        "samples": 0,
+        "avg_hz": 0.0,
+        "peak_hz": 0.0,
+        "mean_ms": 0.0,
+        "jitter_ms": 0.0,
+        "outliers": 0,
+        "intervals": []
+      },
+      "ps5": {
+        "l2_effect": "Off",
+        "r2_effect": "Off",
+        "trigger_status": "Direct HID Active (BT 0x31)",
+        "led_mode": "Default",
+        "custom_rgb": [
+          0,
+          80,
+          255
+        ],
+        "player_leds": 1,
+        "mic_led": 0,
+        "hw_mic_muted": false
+      },
+      "tools": {
+        "touch_mouse": false,
+        "touch_sens": 1.6,
+        "trigger_haptics": false,
+        "haptics_mode": "Balanced"
+      },
+      "ds4": {
+        "active": false,
+        "output_type": "Stopped",
+        "driver_status": "ViGEmBus Ready",
+        "status_msg": "Ready",
+        "prof_idx": 0,
+        "profile_names": [
+          "Default (Xbox 360)",
+          "FPS Competitive",
+          "Racing / Gyro Wheel",
+          "Couch Desktop Media"
+        ],
+        "profile": {
+          "name": "Default (Xbox 360)",
+          "output_mode": "Xbox 360",
+          "ls_deadzone": 0.08,
+          "ls_anti_deadzone": 0.0,
+          "ls_max_zone": 1.0,
+          "ls_sensitivity": 1.0,
+          "ls_curve": "Linear",
+          "rs_deadzone": 0.08,
+          "rs_anti_deadzone": 0.0,
+          "rs_max_zone": 1.0,
+          "rs_sensitivity": 1.0,
+          "rs_curve": "Linear",
+          "l2_deadzone": 0.02,
+          "r2_deadzone": 0.02,
+          "trigger_sensitivity": 1.0,
+          "rumble_boost": 1.0,
+          "gyro_mode": "Off",
+          "gyro_sensitivity": 1.4,
+          "gyro_invert_y": false,
+          "touchpad_mode": "Mouse + Scroll",
+          "touchpad_sens": 1.6,
+          "lightbar_mode": "DSX Manual",
+          "shift_share_media": true,
+          "idle_disconnect_min": 0,
+          "remaps": {}
+        },
+        "selected_btn": "Cross",
+        "ls_curve_pts": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.031,
+            0.0
+          ],
+          [
+            0.062,
+            0.0
+          ],
+          [
+            0.094,
+            0.015
+          ],
+          [
+            0.125,
+            0.049
+          ],
+          [
+            0.156,
+            0.083
+          ],
+          [
+            0.188,
+            0.117
+          ],
+          [
+            0.219,
+            0.151
+          ],
+          [
+            0.25,
+            0.185
+          ],
+          [
+            0.281,
+            0.218
+          ],
+          [
+            0.312,
+            0.252
+          ],
+          [
+            0.344,
+            0.287
+          ],
+          [
+            0.375,
+            0.321
+          ],
+          [
+            0.406,
+            0.354
+          ],
+          [
+            0.438,
+            0.389
+          ],
+          [
+            0.469,
+            0.423
+          ],
+          [
+            0.5,
+            0.457
+          ],
+          [
+            0.531,
+            0.49
+          ],
+          [
+            0.562,
+            0.524
+          ],
+          [
+            0.594,
+            0.559
+          ],
+          [
+            0.625,
+            0.592
+          ],
+          [
+            0.656,
+            0.626
+          ],
+          [
+            0.688,
+            0.661
+          ],
+          [
+            0.719,
+            0.695
+          ],
+          [
+            0.75,
+            0.728
+          ],
+          [
+            0.781,
+            0.762
+          ],
+          [
+            0.812,
+            0.796
+          ],
+          [
+            0.844,
+            0.83
+          ],
+          [
+            0.875,
+            0.864
+          ],
+          [
+            0.906,
+            0.898
+          ],
+          [
+            0.938,
+            0.933
+          ],
+          [
+            0.969,
+            0.966
+          ],
+          [
+            1.0,
+            1.0
+          ]
+        ],
+        "rs_curve_pts": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.031,
+            0.0
+          ],
+          [
+            0.062,
+            0.0
+          ],
+          [
+            0.094,
+            0.015
+          ],
+          [
+            0.125,
+            0.049
+          ],
+          [
+            0.156,
+            0.083
+          ],
+          [
+            0.188,
+            0.117
+          ],
+          [
+            0.219,
+            0.151
+          ],
+          [
+            0.25,
+            0.185
+          ],
+          [
+            0.281,
+            0.218
+          ],
+          [
+            0.312,
+            0.252
+          ],
+          [
+            0.344,
+            0.287
+          ],
+          [
+            0.375,
+            0.321
+          ],
+          [
+            0.406,
+            0.354
+          ],
+          [
+            0.438,
+            0.389
+          ],
+          [
+            0.469,
+            0.423
+          ],
+          [
+            0.5,
+            0.457
+          ],
+          [
+            0.531,
+            0.49
+          ],
+          [
+            0.562,
+            0.524
+          ],
+          [
+            0.594,
+            0.559
+          ],
+          [
+            0.625,
+            0.592
+          ],
+          [
+            0.656,
+            0.626
+          ],
+          [
+            0.688,
+            0.661
+          ],
+          [
+            0.719,
+            0.695
+          ],
+          [
+            0.75,
+            0.728
+          ],
+          [
+            0.781,
+            0.762
+          ],
+          [
+            0.812,
+            0.796
+          ],
+          [
+            0.844,
+            0.83
+          ],
+          [
+            0.875,
+            0.864
+          ],
+          [
+            0.906,
+            0.898
+          ],
+          [
+            0.938,
+            0.933
+          ],
+          [
+            0.969,
+            0.966
+          ],
+          [
+            1.0,
+            1.0
+          ]
+        ],
+        "out_ls": [
+          0.0,
+          0.0
+        ],
+        "out_rs": [
+          0.0,
+          0.0
+        ],
+        "out_l2": 0.0,
+        "out_r2": 0.0,
+        "out_buttons": [],
+        "game_rumble": [
+          0,
+          0
+        ]
+      }
+    },
+    "audio": {
+      "speaker_status": "Audio Ready",
+      "selected_speaker": "Auto (Controller USB)",
+      "mic_running": false,
+      "mic_device": "Stopped",
+      "mic_format": "",
+      "mic_level": 0.0,
+      "mic_peak": 0.0
+    },
+    "system": {
+      "has_hidapi": true,
+      "has_vgamepad": true,
+      "hidhide_available": false,
+      "hidhide_status": "HidHide Not Installed (Optional)",
+      "sdl2_path": "C:\\Users\\FK\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\site-packages\\pygame\\SDL2.dll",
+      "conflicts": []
+    },
+    "qc_history": [
+      {
+        "device_key": "030057564c050000e60c000000006800_14:3A:9A:AE:AD:A1",
+        "name": "DualSense Wireless Controller",
+        "timestamp": "2026-12-10T18:18:38",
+        "mode": "MANUAL",
+        "verdict": "WARN",
+        "max_drift_pct": 0.0,
+        "deadzone_pct": 3,
+        "left_circ_err": null,
+        "right_circ_err": null,
+        "avg_hz": 0.0,
+        "buttons": "0/17"
+      }
+    ],
+    "settings": {
+      "chatter_gap_ms": 5.0,
+      "chatter_max_hold_ms": 18.0,
+      "stick_drift_warn_pct": 5.0,
+      "stick_drift_fail_pct": 10.0,
+      "gyro_drift_warn_dps": 1.5,
+      "gyro_drift_fail_dps": 4.0,
+      "preferred_speaker": "Auto (Controller USB)",
+      "preferred_mic": "Auto (Controller USB)",
+      "trigger_haptics_mode": "Balanced",
+      "auto_cloak_hidhide": true,
+      "reports_dir": "C:\\Users\\FK\\Desktop\\ControllerLab\\controller_reports",
+      "auto_open_html_report": true,
+      "export_json": true,
+      "export_txt": true,
+      "ui_scale_pct": 100,
+      "first_run_completed": false
+    },
+    "constants": {
+      "ds5_triggers": [
+        "Off",
+        "Resistance",
+        "Weapon",
+        "Bow",
+        "MachineGun",
+        "Gallop"
+      ],
+      "curves": [
+        "Linear",
+        "Enhanced",
+        "Quadratic",
+        "Instant"
+      ],
+      "gyro_modes": [
+        "Off",
+        "Gyro Mouse",
+        "Gyro Aim (L2)",
+        "Gyro Steer (LX)"
+      ],
+      "touch_modes": [
+        "Mouse + Scroll",
+        "DS4 Passthrough",
+        "Swipe Shortcuts",
+        "Disabled"
+      ],
+      "lightbar_modes": [
+        "DSX Manual",
+        "Battery",
+        "Profile Blue",
+        "Rainbow",
+        "Off"
+      ],
+      "idle_options": [
+        0,
+        5,
+        10,
+        15,
+        30
+      ],
+      "remap_targets": [
+        "Default (1:1)",
+        "Cross / A",
+        "Circle / B",
+        "Square / X",
+        "Triangle / Y",
+        "L1 / LB",
+        "R1 / RB",
+        "L3 / LS",
+        "R3 / RS",
+        "D-Up",
+        "D-Down",
+        "D-Left",
+        "D-Right",
+        "Turbo Rapid (15Hz)",
+        "Mouse: Left Click",
+        "Mouse: Right Click",
+        "Key: Space",
+        "Key: Esc",
+        "Key: Enter",
+        "Key: Tab",
+        "Key: Shift",
+        "Key: Ctrl",
+        "Key: Alt",
+        "Key: W",
+        "Key: A",
+        "Key: S",
+        "Key: D",
+        "Key: E",
+        "Key: R",
+        "Key: F12",
+        "Media: Play/Pause",
+        "Media: Vol+",
+        "Media: Vol-",
+        "Media: Mute",
+        "Media: Next",
+        "Media: Prev"
+      ]
+    },
+    "audio_outputs": [
+      "Speakers (Realtek(R) Audio)"
+    ],
+    "audio_inputs": [
+      "Microphone (Realtek(R) Audio)"
+    ]
+  }
+}

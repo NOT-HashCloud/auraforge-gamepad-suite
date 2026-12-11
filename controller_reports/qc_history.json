@@ -1,0 +1,28 @@
+[
+  {
+    "device_key": "030057564c050000e60c000000006800_14:3A:9A:AE:AD:A1",
+    "name": "DualSense Wireless Controller",
+    "timestamp": "2026-12-10T18:18:38",
+    "mode": "MANUAL",
+    "verdict": "WARN",
+    "max_drift_pct": 0.0,
+    "deadzone_pct": 3,
+    "left_circ_err": null,
+    "right_circ_err": null,
+    "avg_hz": 0.0,
+    "buttons": "0/17"
+  },
+  {
+    "device_key": "030057564c050000e60c000000006800_14:3A:9A:AE:AD:A1",
+    "name": "DualSense Wireless Controller",
+    "timestamp": "2026-12-10T18:29:28",
+    "mode": "GUIDED_FULL",
+    "verdict": "FAIL",
+    "max_drift_pct": 4.31,
+    "deadzone_pct": 8,
+    "left_circ_err": 9.52,
+    "right_circ_err": 7.38,
+    "avg_hz": 500.8,
+    "buttons": "17/17"
+  }
+]

@@ -1,0 +1,907 @@
+/* ControllerLab 60 FPS Frontend Engine */
+let currentTab = 0;
+let currentDs4Sub = 0;
+let lastPadSignature = "";
+let lastEditTs = 0;
+let conflictDismissed = false;
+let latestState = null;
+let pollInFlight = false;
+
+/* ---------- SVG CONTROLLER GENERATOR (LIVE MAP & VISUAL REMAPPER) ---------- */
+const SVG_BUTTON_SPOTS = [
+  { id: "L2", x: 95, y: 26, w: 52, h: 20, rx: 6, lbl: "L2" },
+  { id: "R2", x: 313, y: 26, w: 52, h: 20, rx: 6, lbl: "R2" },
+  { id: "L1", x: 90, y: 50, w: 62, h: 20, rx: 6, lbl: "L1" },
+  { id: "R1", x: 308, y: 50, w: 62, h: 20, rx: 6, lbl: "R1" },
+  { id: "D-Up", x: 103, y: 102, w: 24, h: 24, rx: 5, lbl: "U" },
+  { id: "D-Down", x: 103, y: 150, w: 24, h: 24, rx: 5, lbl: "D" },
+  { id: "D-Left", x: 79, y: 126, w: 24, h: 24, rx: 5, lbl: "L" },
+  { id: "D-Right", x: 127, y: 126, w: 24, h: 24, rx: 5, lbl: "R" },
+  { id: "Triangle", x: 332, y: 98, w: 28, h: 28, rx: 14, lbl: "△" },
+  { id: "Circle", x: 360, y: 126, w: 28, h: 28, rx: 14, lbl: "○" },
+  { id: "Cross", x: 332, y: 154, w: 28, h: 28, rx: 14, lbl: "✕" },
+  { id: "Square", x: 304, y: 126, w: 28, h: 28, rx: 14, lbl: "□" },
+  { id: "Share", x: 152, y: 84, w: 22, h: 16, rx: 5, lbl: "SH" },
+  { id: "Options", x: 286, y: 84, w: 22, h: 16, rx: 5, lbl: "OP" },
+  { id: "TouchClk", x: 180, y: 76, w: 100, h: 54, rx: 8, lbl: "TOUCH" },
+  { id: "PS", x: 217, y: 170, w: 26, h: 20, rx: 8, lbl: "PS" },
+  { id: "MicMute", x: 220, y: 196, w: 20, h: 12, rx: 4, lbl: "MIC" },
+  { id: "L3", x: 155, y: 172, w: 40, h: 40, rx: 20, lbl: "L3" },
+  { id: "R3", x: 265, y: 172, w: 40, h: 40, rx: 20, lbl: "R3" }
+];
+
+function buildControllerSVG(prefix, clickable) {
+  let parts = [
+    `<svg viewBox="0 0 460 255" width="100%" style="max-width:430px;height:auto">`,
+    `<path d="M95,68 C58,72 34,115 28,178 C24,218 48,242 78,232 C104,222 122,198 148,198 L312,198 C338,198 356,222 382,232 C412,242 436,218 432,178 C426,115 402,72 365,68 Z" fill="#1e293b" stroke="#475569" stroke-width="2.5"/>`,
+    `<rect id="${prefix}-ledbar" x="176" y="73" width="108" height="60" rx="10" fill="none" stroke="#38bdf8" stroke-width="2" opacity="0.7"/>`
+  ];
+  for (const b of SVG_BUTTON_SPOTS) {
+    const cursor = clickable ? "cursor:pointer" : "";
+    const clickAttr = clickable ? `onclick="selectRemapBtn('${b.id}')"` : "";
+    parts.push(
+      `<g ${clickAttr} style="${cursor}">`,
+      `<rect id="${prefix}-btn-${b.id}" x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="${b.rx}" fill="#0f172a" stroke="#64748b" stroke-width="1.6"/>`,
+      `<text x="${b.x + b.w / 2}" y="${b.y + b.h / 2 + 4}" text-anchor="middle" fill="#cbd5e1" font-size="10" font-weight="700">${b.lbl}</text>`,
+      `</g>`
+    );
+  }
+  if (!clickable) {
+    parts.push(
+      `<circle id="${prefix}-stick-l" cx="175" cy="192" r="10" fill="#38bdf8" opacity="0.85"/>`,
+      `<circle id="${prefix}-stick-r" cx="285" cy="192" r="10" fill="#38bdf8" opacity="0.85"/>`,
+      `<circle id="${prefix}-tp-f0" cx="230" cy="103" r="5" fill="#38bdf8" visibility="hidden"/>`,
+      `<circle id="${prefix}-tp-f1" cx="230" cy="103" r="5" fill="#f472b6" visibility="hidden"/>`
+    );
+  }
+  parts.push(`</svg>`);
+  return parts.join("");
+}
+
+/* ---------- NAVIGATION & ACTIONS ---------- */
+function switchTab(idx) {
+  currentTab = idx;
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", parseInt(b.dataset.tab) === idx));
+  document.querySelectorAll(".tab-pane").forEach((p, i) => p.classList.toggle("active", i === idx));
+  if (idx === 5) refreshSystemInfo();
+}
+
+function switchDs4Sub(idx) {
+  currentDs4Sub = idx;
+  document.querySelectorAll(".subtab-btn").forEach(b => b.classList.toggle("active", parseInt(b.dataset.sub) === idx));
+  document.querySelectorAll(".ds4-sub").forEach((p, i) => p.classList.toggle("hidden", i !== idx));
+}
+
+async function apiAction(action, value = null) {
+  if (!window.pywebview || !window.pywebview.api) return;
+  lastEditTs = Date.now();
+  try {
+    await window.pywebview.api.run_action(action, value);
+  } catch (e) { console.error(e); }
+}
+
+async function onSelectController(val) {
+  if (!window.pywebview) return;
+  lastPadSignature = "";
+  await window.pywebview.api.select_controller(parseInt(val));
+}
+
+async function refreshControllers() {
+  if (window.pywebview) await window.pywebview.api.refresh_controllers();
+}
+
+function onCustomColor(hex) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  apiAction("custom_rgb", [r, g, b]);
+}
+
+function updateDs4Field(field, val) {
+  lastEditTs = Date.now();
+  const payload = {};
+  payload[field] = val;
+  apiAction("ds4_update_profile", payload);
+}
+
+function createNewProfile() {
+  const inp = document.getElementById("newProfName");
+  const name = (inp.value || "").trim() || "Custom Profile";
+  inp.value = "";
+  apiAction("ds4_new_profile", name);
+}
+
+function selectRemapBtn(btnId) {
+  apiAction("ds4_select_btn", btnId);
+}
+
+async function saveSetting(key, val) {
+  lastEditTs = Date.now();
+  if (!window.pywebview) return;
+  const obj = {};
+  obj[key] = val;
+  await window.pywebview.api.update_settings(obj);
+}
+
+function applyUiScale(pct) {
+  document.documentElement.style.zoom = (pct / 100).toString();
+  saveSetting("ui_scale_pct", pct);
+}
+
+async function openReportsDir() {
+  if (window.pywebview) await window.pywebview.api.open_reports_folder();
+}
+
+async function exportDebugLog() {
+  if (!window.pywebview) return;
+  const res = await window.pywebview.api.export_debug_log();
+  document.getElementById("debugLogStatus").textContent = res.path ? `Saved: ${res.path}` : "Failed";
+}
+
+function dismissConflict() { conflictDismissed = true; document.getElementById("conflictBanner").classList.add("hidden"); }
+function openSetupModal() { document.getElementById("setupModal").classList.remove("hidden"); refreshSystemInfo(); }
+
+async function finishFirstRun() {
+  document.getElementById("setupModal").classList.add("hidden");
+  if (window.pywebview) await window.pywebview.api.complete_first_run();
+}
+
+async function triggerDriverInstall(key) {
+  if (!window.pywebview) return;
+  document.getElementById("modalInstallMsg").textContent = `Launching ${key} installer...`;
+  const res = await window.pywebview.api.install_driver(key);
+  document.getElementById("modalInstallMsg").textContent = res.message || "";
+}
+
+/* ---------- SYSTEM & DRIVER INFO ---------- */
+async function refreshSystemInfo() {
+  if (!window.pywebview || !window.pywebview.api) return;
+  const info = await window.pywebview.api.get_system_info();
+  if (!info) return;
+
+  const spkSel = document.getElementById("setSpeakerDev");
+  const spkOpts = ["Auto (Controller USB)", "System Default", ...(info.audio_outputs || [])];
+  spkSel.innerHTML = spkOpts.map(o => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
+  spkSel.value = info.settings.preferred_speaker || "Auto (Controller USB)";
+
+  const micSel = document.getElementById("setMicDev");
+  const micOpts = ["Auto (Controller USB)", "System Default", ...(info.audio_inputs || [])];
+  micSel.innerHTML = micOpts.map(o => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
+  micSel.value = info.settings.preferred_mic || "Auto (Controller USB)";
+
+  const vigem = info.drivers.vigembus;
+  const hh = info.drivers.hidhide;
+  const wv2 = info.drivers.webview2;
+
+  const cardsHtml = `
+    <table>
+      <tr><th>Component</th><th>Status</th><th>Action</th></tr>
+      <tr>
+        <td><b>ViGEmBus Virtual Gamepad Driver</b></td>
+        <td><span class="pill ${vigem.installed ? 'pass' : 'warn'}">${escapeHtml(vigem.detail)}</span></td>
+        <td><button class="btn sm primary" onclick="triggerDriverInstall('vigembus')">${vigem.installed ? 'Repair / Reinstall' : 'Install ViGEmBus (Admin)'}</button></td>
+      </tr>
+      <tr>
+        <td><b>HidHide Double-Input Cloaking Driver</b></td>
+        <td><span class="pill ${hh.installed ? 'pass' : ''}">${escapeHtml(hh.detail)}</span></td>
+        <td><button class="btn sm" onclick="triggerDriverInstall('hidhide')">${hh.installed ? 'Reinstall HidHide' : 'Install HidHide (Optional)'}</button></td>
+      </tr>
+      <tr>
+        <td><b>Microsoft Edge WebView2 UI Runtime</b></td>
+        <td><span class="pill pass">${escapeHtml(wv2.detail)}</span></td>
+        <td><span style="color:var(--text-muted);font-size:11.5px">Active</span></td>
+      </tr>
+    </table>`;
+  document.getElementById("driverCardsContainer").innerHTML = cardsHtml;
+  document.getElementById("modalDriverList").innerHTML = cardsHtml;
+
+  if (!info.settings.first_run_completed && !vigem.installed) {
+    document.getElementById("setupModal").classList.remove("hidden");
+  }
+}
+
+/* ---------- HELPERS ---------- */
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function canSyncInputs() {
+  const tag = document.activeElement ? document.activeElement.tagName : "";
+  if (tag === "INPUT" || tag === "SELECT") return false;
+  return (Date.now() - lastEditTs) > 350;
+}
+
+function setupHiDPICanvas(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const logicalW = parseInt(canvas.getAttribute("data-lw") || canvas.width);
+  const logicalH = parseInt(canvas.getAttribute("data-lh") || canvas.height);
+  if (!canvas.hasAttribute("data-lw")) {
+    canvas.setAttribute("data-lw", logicalW);
+    canvas.setAttribute("data-lh", logicalH);
+    canvas.style.width = logicalW + "px";
+    canvas.style.height = logicalH + "px";
+  }
+  if (canvas.width !== Math.round(logicalW * dpr) || canvas.height !== Math.round(logicalH * dpr)) {
+    canvas.width = Math.round(logicalW * dpr);
+    canvas.height = Math.round(logicalH * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: logicalW, h: logicalH };
+}
+
+/* ---------- STATIC DOM BUILDERS ON CONTROLLER CHANGE ---------- */
+function rebuildControllerDOM(snap) {
+  const s = snap.session;
+  const c = snap.constants;
+
+  // Axes rows
+  document.getElementById("axesContainer").innerHTML = s.axes.map(a => `
+    <div class="axis-row">
+      <div><b>#${a.index} ${escapeHtml(a.label)}</b></div>
+      <div id="ax-val-${a.index}" style="font-family:Consolas,monospace">+0.000</div>
+      <div class="bar-track">
+        <div class="bar-fill" id="ax-fill-${a.index}"></div>
+        <div class="bar-needle" id="ax-ndl-${a.index}"></div>
+      </div>
+      <div id="ax-drf-${a.index}" style="font-size:11px;color:var(--text-muted)">Drf: 0.0%</div>
+      <div><span class="pill" id="ax-st-${a.index}">PASS</span></div>
+    </div>
+  `).join("");
+
+  // Bit-depth rows
+  document.getElementById("bitDepthContainer").innerHTML = s.axes.map(a => `
+    <div class="axis-row" style="grid-template-columns:90px 140px 1fr 140px">
+      <div><b>#${a.index} ${escapeHtml(a.label)}</b></div>
+      <div id="bd-steps-${a.index}">0 steps</div>
+      <div class="bar-track"><div class="bar-fill" id="bd-bar-${a.index}" style="left:0;width:0%"></div></div>
+      <div id="bd-bits-${a.index}" style="text-align:right;font-family:Consolas,monospace">0.00-bit</div>
+    </div>
+  `).join("");
+
+  // Buttons grid
+  document.getElementById("buttonsGrid").innerHTML = s.buttons.map(b => `
+    <div class="pad-cell" id="bcell-${b.index}">
+      <div class="b-name">${escapeHtml(b.display)}</div>
+      <div class="b-meta" id="bmeta-${b.index}">Hits: 0 &bull; Clean</div>
+    </div>
+  `).join("");
+
+  // PS5 Trigger preset buttons
+  document.getElementById("l2PresetBtns").innerHTML = c.ds5_triggers.map(m =>
+    `<button class="btn sm" id="l2p-${m}" onclick="apiAction('ps5_l2','${m}')">${m}</button>`
+  ).join("");
+  document.getElementById("r2PresetBtns").innerHTML = c.ds5_triggers.map(m =>
+    `<button class="btn sm" id="r2p-${m}" onclick="apiAction('ps5_r2','${m}')">${m}</button>`
+  ).join("");
+
+  // DS4Windows static selects
+  const curveHtml = c.curves.map(x => `<option value="${x}">${x}</option>`).join("");
+  document.getElementById("lsCurveSelect").innerHTML = curveHtml;
+  document.getElementById("rsCurveSelect").innerHTML = curveHtml;
+  document.getElementById("ds4GyroMode").innerHTML = c.gyro_modes.map(x => `<option value="${x}">${x}</option>`).join("");
+  document.getElementById("ds4TouchMode").innerHTML = c.touch_modes.map(x => `<option value="${x}">${x}</option>`).join("");
+  document.getElementById("ds4LedMode").innerHTML = c.lightbar_modes.map(x => `<option value="${x}">${x}</option>`).join("");
+
+  // Remap target buttons
+  document.getElementById("remapTargetsGrid").innerHTML = c.remap_targets.map(t =>
+    `<button class="btn sm" data-target="${escapeHtml(t)}" onclick="apiAction('ds4_set_remap', '${escapeHtml(t)}')">${escapeHtml(t)}</button>`
+  ).join("");
+}
+
+/* ---------- 60 FPS RENDERERS ---------- */
+function renderLiveSVG(s) {
+  const pressedSet = new Set();
+  const alias = {
+    "A": "Cross", "B": "Circle", "X": "Square", "Y": "Triangle",
+    "LB": "L1", "RB": "R1", "Back": "Share", "Create": "Share",
+    "Start": "Options", "Guide": "PS", "LS": "L3", "RS": "R3"
+  };
+  for (const b of s.buttons) {
+    if (b.pressed && b.label) pressedSet.add(alias[b.label] || b.label);
+  }
+  for (const h of s.hats) {
+    if (h.hy === 1) pressedSet.add("D-Up");
+    if (h.hy === -1) pressedSet.add("D-Down");
+    if (h.hx === -1) pressedSet.add("D-Left");
+    if (h.hx === 1) pressedSet.add("D-Right");
+  }
+  if (s.axes.length > 4 && s.axes[4].current > -0.4) pressedSet.add("L2");
+  if (s.axes.length > 5 && s.axes[5].current > -0.4) pressedSet.add("R2");
+
+  for (const spot of SVG_BUTTON_SPOTS) {
+    const el = document.getElementById(`live-btn-${spot.id}`);
+    if (el) {
+      const act = pressedSet.has(spot.id);
+      el.setAttribute("fill", act ? "#2563eb" : "#0f172a");
+      el.setAttribute("stroke", act ? "#7dd3fc" : "#64748b");
+    }
+  }
+  const rgb = s.ps5.custom_rgb || [0, 80, 255];
+  const led = document.getElementById("live-ledbar");
+  if (led) led.setAttribute("stroke", `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`);
+
+  if (s.sticks.length >= 1) {
+    const sl = document.getElementById("live-stick-l");
+    if (sl) {
+      sl.setAttribute("cx", (175 + s.sticks[0].x * 14).toFixed(1));
+      sl.setAttribute("cy", (192 + s.sticks[0].y * 14).toFixed(1));
+    }
+  }
+  if (s.sticks.length >= 2) {
+    const sr = document.getElementById("live-stick-r");
+    if (sr) {
+      sr.setAttribute("cx", (285 + s.sticks[1].x * 14).toFixed(1));
+      sr.setAttribute("cy", (192 + s.sticks[1].y * 14).toFixed(1));
+    }
+  }
+
+  for (let fid = 0; fid < 2; fid++) {
+    const dot = document.getElementById(`live-tp-f${fid}`);
+    const f = s.touchpad.fingers.find(x => x.id === fid);
+    if (dot) {
+      if (f) {
+        dot.setAttribute("visibility", "visible");
+        dot.setAttribute("cx", (184 + f.x * 92).toFixed(1));
+        dot.setAttribute("cy", (80 + f.y * 46).toFixed(1));
+      } else {
+        dot.setAttribute("visibility", "hidden");
+      }
+    }
+  }
+}
+
+function drawStickCanvas(canvasId, stick, badgeId, coordId) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return;
+  const { ctx, w, h } = setupHiDPICanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+  const cx = w / 2, cy = h / 2, rUnit = 78;
+
+  ctx.strokeStyle = "#1e293b";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(12, cy); ctx.lineTo(w - 12, cy);
+  ctx.moveTo(cx, 12); ctx.lineTo(cx, h - 12);
+  ctx.stroke();
+
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = "#475569";
+  ctx.beginPath(); ctx.arc(cx, cy, rUnit, 0, Math.PI * 2); ctx.stroke();
+  ctx.setLineDash([]);
+
+  if (!stick) return;
+
+  // Outer gate polygon
+  const pts = [];
+  stick.bins.forEach((val, idx) => {
+    if (val > 0) {
+      const rad = (idx * 10) * Math.PI / 180;
+      const rr = Math.min(1.25, val) * rUnit;
+      pts.push([cx + Math.cos(rad) * rr, cy + Math.sin(rad) * rr]);
+    }
+  });
+  if (pts.length >= 3) {
+    ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    pts.forEach(([px, py], i) => i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py));
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Trace dots
+  ctx.fillStyle = "rgba(56, 189, 248, 0.65)";
+  for (const [tx, ty] of stick.trace) {
+    ctx.fillRect(cx + tx * rUnit - 1, cy + ty * rUnit - 1, 2, 2);
+  }
+
+  // Live position
+  const lx = cx + stick.x * rUnit, ly = cy + stick.y * rUnit;
+  ctx.fillStyle = "#facc15";
+  ctx.beginPath(); ctx.arc(lx, ly, 5.5, 0, Math.PI * 2); ctx.fill();
+
+  const bEl = document.getElementById(badgeId);
+  if (bEl) {
+    bEl.textContent = stick.err_pct !== null ? `Err: ${stick.err_pct.toFixed(1)}%` : `${stick.sectors}/36`;
+    bEl.className = "pill " + (stick.err_pct !== null ? (stick.err_pct < 12 ? "pass" : "warn") : "");
+  }
+  const cEl = document.getElementById(coordId);
+  if (cEl) cEl.textContent = `X: ${stick.x >= 0 ? '+' : ''}${stick.x.toFixed(3)} • Y: ${stick.y >= 0 ? '+' : ''}${stick.y.toFixed(3)}`;
+}
+
+function drawTouchpadCanvas(tp) {
+  const canvas = document.getElementById("touchpadCanvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const hw = w / 2, hh = h / 2;
+  const quads = [["TL", 0, 0], ["TR", hw, 0], ["BL", 0, hh], ["BR", hw, hh]];
+  for (const [q, qx, qy] of quads) {
+    const hit = tp.quadrants.includes(q);
+    ctx.fillStyle = hit ? "rgba(22, 163, 74, 0.25)" : "#0f172a";
+    ctx.fillRect(qx + 2, qy + 2, hw - 4, hh - 4);
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11px Segoe UI";
+    ctx.fillText(q, qx + 10, qy + 18);
+  }
+
+  for (const [tx, ty, fid] of tp.trail) {
+    ctx.fillStyle = fid === 0 ? "#38bdf8" : "#f472b6";
+    ctx.beginPath(); ctx.arc(tx * (w - 12) + 6, ty * (h - 12) + 6, 2.2, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const f of tp.fingers) {
+    ctx.fillStyle = f.id === 0 ? "#38bdf8" : "#f472b6";
+    ctx.beginPath(); ctx.arc(f.x * (w - 12) + 6, f.y * (h - 12) + 6, 7.5, 0, Math.PI * 2); ctx.fill();
+  }
+
+  document.getElementById("tpBadge").textContent = `${tp.quadrants.length}/4 Corners • ${tp.max_fingers}F`;
+  document.getElementById("tpBadge").className = "pill " + (tp.quadrants.length === 4 ? "pass" : "");
+  document.getElementById("tpMetaText").textContent =
+    `Span: ${tp.span_x}% × ${tp.span_y}% • Touch Downs: ${tp.downs} • Motion Packets: ${tp.moves}`;
+}
+
+function drawHorizonCanvas(m) {
+  const canvas = document.getElementById("horizonCanvas");
+  if (!canvas) return;
+  const { ctx, w, h } = setupHiDPICanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+  const cx = w / 2, cy = h / 2, r = 82;
+
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.clip();
+  ctx.translate(cx, cy);
+  ctx.rotate((m.roll * Math.PI) / 180);
+  const py = Math.max(-r, Math.min(r, m.pitch * 1.4));
+
+  ctx.fillStyle = "#0c4a6e";
+  ctx.fillRect(-r * 2, -r * 2, r * 4, r * 2 + py);
+  ctx.fillStyle = "#1e293b";
+  ctx.fillRect(-r * 2, py, r * 4, r * 2);
+
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(-r, py); ctx.lineTo(r, py); ctx.stroke();
+  ctx.restore();
+
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#facc15";
+  ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawPollingCanvas(intervals) {
+  const canvas = document.getElementById("pollingCanvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!intervals || intervals.length < 3) {
+    ctx.fillStyle = "#64748b";
+    ctx.font = "12px Segoe UI";
+    ctx.fillText("Waiting for HID/stick interval packets...", 18, h / 2);
+    return;
+  }
+  const maxV = Math.max(10, Math.min(30, Math.max(...intervals)));
+  const bw = Math.max(2, (w - 16) / intervals.length);
+  intervals.forEach((dt, i) => {
+    const bh = Math.min(h - 16, (dt / maxV) * (h - 18));
+    ctx.fillStyle = dt > 12 ? "#ef4444" : (dt > 6.5 ? "#f59e0b" : "#38bdf8");
+    ctx.fillRect(8 + i * bw, h - 8 - bh, Math.max(1.5, bw - 0.8), bh);
+  });
+}
+
+function drawCurveCanvas(canvasId, pts, dz, maxZ, rawX, rawY, outX, outY) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas || !pts) return;
+  const { ctx, w, h } = setupHiDPICanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+  const pad = 22, gw = w - pad * 2, gh = h - pad * 2;
+
+  // Deadzone shaded band
+  ctx.fillStyle = "rgba(239, 68, 68, 0.16)";
+  ctx.fillRect(pad, pad, gw * dz, gh);
+
+  // Linear reference
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = "#334155";
+  ctx.beginPath(); ctx.moveTo(pad, pad + gh); ctx.lineTo(pad + gw, pad); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Shaped response curve
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => {
+    const px = pad + x * gw, py = pad + gh - y * gh;
+    i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+
+  // Live input -> output dot
+  const inR = Math.min(1, Math.hypot(rawX, rawY));
+  const outR = Math.min(1, Math.hypot(outX, outY));
+  ctx.fillStyle = "#facc15";
+  ctx.beginPath(); ctx.arc(pad + inR * gw, pad + gh - outR * gh, 5, 0, Math.PI * 2); ctx.fill();
+}
+
+/* ---------- MAIN STATE UPDATE LOOP ---------- */
+function renderState(snap) {
+  latestState = snap;
+
+  // Sidebar footer
+  document.getElementById("sbHid").textContent = snap.system.has_hidapi ? "Active" : "Missing";
+  document.getElementById("sbVigem").textContent = snap.system.has_vgamepad ? "Loaded" : "Zero-Driver";
+  document.getElementById("sbHidHide").textContent = snap.system.hidhide_available ? "Ready" : "Optional";
+
+  // Conflict banner
+  if (snap.system.conflicts && snap.system.conflicts.length > 0 && !conflictDismissed) {
+    document.getElementById("conflictBanner").classList.remove("hidden");
+    document.getElementById("conflictText").textContent =
+      `Conflicting software running (${snap.system.conflicts.join(", ")}). Close them if Adaptive Triggers or Rumble are blocked.`;
+  } else {
+    document.getElementById("conflictBanner").classList.add("hidden");
+  }
+
+  // Controller dropdown
+  const padSel = document.getElementById("padSelect");
+  const listSig = (snap.controller_list || []).join("|");
+  if (padSel.getAttribute("data-sig") !== listSig && canSyncInputs()) {
+    padSel.setAttribute("data-sig", listSig);
+    padSel.innerHTML = snap.controller_count > 0
+      ? snap.controller_list.map((nm, i) => `<option value="${i}">${escapeHtml(nm)}</option>`).join("")
+      : `<option value="0">Waiting for controller...</option>`;
+    padSel.value = String(snap.active_idx);
+  }
+
+  if (!snap.connected || !snap.session) {
+    document.getElementById("emptyState").classList.remove("hidden");
+    document.getElementById("connectedViews").classList.add("hidden");
+    return;
+  }
+
+  document.getElementById("emptyState").classList.add("hidden");
+  document.getElementById("connectedViews").classList.remove("hidden");
+
+  const s = snap.session;
+  const sig = `${s.guid}_${s.axes.length}_${s.buttons.length}`;
+  if (sig !== lastPadSignature) {
+    lastPadSignature = sig;
+    rebuildControllerDOM(snap);
+  }
+
+  // Top badges
+  document.getElementById("badgeBus").textContent = `${s.family} • ${s.bus}`;
+  document.getElementById("badgeBoard").textContent = s.board_revision !== "N/A" ? s.board_revision : s.vid_pid;
+  document.getElementById("badgePower").textContent = `Bat: ${s.power}`;
+  const hzVal = s.polling.avg_hz > 0 ? `${s.polling.avg_hz.toFixed(0)} Hz` : (s.polling.peak_hz > 0 ? `${s.polling.peak_hz.toFixed(0)} Hz` : "Idle");
+  document.getElementById("badgePoll").textContent = `Poll: ${hzVal}`;
+  const rBadge = document.getElementById("badgeRumble");
+  rBadge.textContent = `Rumble: ${s.rumble_short}`;
+  rBadge.className = "pill " + (s.rumble_code === "SUPPORTED_FELT" ? "pass" : (s.rumble_code === "NO_RESPONSE" ? "fail" : ""));
+
+  // Dynamic Status Banner (Auto-Test / Rumble Confirm / Calibration / Report Toast)
+  const sb = document.getElementById("statusBanner");
+  const bTitle = document.getElementById("bannerTitle");
+  const bSub = document.getElementById("bannerSub");
+  const bAct = document.getElementById("bannerActions");
+
+  if (s.auto.active) {
+    sb.className = "banner auto";
+    bTitle.textContent = `${s.auto.mode} [${s.auto.step_num}/${s.auto.total_steps}] — ${s.auto.stage_title}`;
+    bSub.textContent = s.auto.prompt;
+    let btns = `<button class="btn sm danger" onclick="apiAction('stop_auto')">Stop (Esc)</button>`;
+    if (s.auto.stage_id === "RUMBLE_CONFIRM") {
+      btns = `<button class="btn sm success" onclick="apiAction('rumble_yes')">YES Felt It</button>
+              <button class="btn sm warn" onclick="apiAction('rumble_no')">NO Vibe</button>
+              <button class="btn sm primary" onclick="apiAction('rumble')">Pulse Again</button>` + btns;
+    } else if (!["IDLE_CHECK", "CALIB_DRIFT", "LED_CYCLE", "RUMBLE_SWEEP"].includes(s.auto.stage_id)) {
+      btns = `<button class="btn sm" onclick="apiAction('skip_auto')">Skip</button>
+              <button class="btn sm danger" onclick="apiAction('fail_auto')">Mark Broken</button>` + btns;
+    }
+    if (bAct.getAttribute("data-stage") !== s.auto.stage_id) {
+      bAct.setAttribute("data-stage", s.auto.stage_id);
+      bAct.innerHTML = btns;
+    }
+  } else if (s.rumble_code === "AWAITING_CONFIRM") {
+    sb.className = "banner warn";
+    bTitle.textContent = "Physical Rumble Confirmation";
+    bSub.textContent = "Did the controller vibrate? Click YES or NO (or press Cross / Circle on controller).";
+    if (bAct.getAttribute("data-stage") !== "MANUAL_RUMBLE") {
+      bAct.setAttribute("data-stage", "MANUAL_RUMBLE");
+      bAct.innerHTML = `<button class="btn sm success" onclick="apiAction('rumble_yes')">YES Felt It</button>
+                        <button class="btn sm danger" onclick="apiAction('rumble_no')">NO Vibe</button>
+                        <button class="btn sm primary" onclick="apiAction('rumble')">Pulse Again</button>`;
+    }
+  } else if (s.calibrating) {
+    sb.className = "banner warn";
+    bTitle.textContent = `HANDS OFF CONTROLLER! Calibrating... (${s.calib_remaining}s)`;
+    bSub.textContent = "Measuring resting stick drift, trigger bleed, and 6-axis gyroscope noise floor.";
+    bAct.setAttribute("data-stage", "CALIB");
+    bAct.innerHTML = "";
+  } else {
+    sb.classList.add("hidden");
+  }
+
+  // Render active tab only for maximum 60 FPS performance
+  if (currentTab === 0) {
+    document.getElementById("diagDeadzoneRec").textContent = `Rec Deadzone: ${s.recommended_deadzone_pct}%`;
+    renderLiveSVG(s);
+    drawStickCanvas("lsCircCanvas", s.sticks[0], "lsCircBadge", "lsCoordText");
+    drawStickCanvas("rsCircCanvas", s.sticks[1], "rsCircBadge", "rsCoordText");
+    drawTouchpadCanvas(s.touchpad);
+
+    for (const a of s.axes) {
+      const vEl = document.getElementById(`ax-val-${a.index}`);
+      const fEl = document.getElementById(`ax-fill-${a.index}`);
+      const nEl = document.getElementById(`ax-ndl-${a.index}`);
+      const dEl = document.getElementById(`ax-drf-${a.index}`);
+      const sEl = document.getElementById(`ax-st-${a.index}`);
+      if (!vEl) continue;
+      vEl.textContent = (a.current >= 0 ? "+" : "") + a.current.toFixed(3);
+      const x1 = ((a.min_val + 1) / 2) * 100;
+      const x2 = ((a.max_val + 1) / 2) * 100;
+      fEl.style.left = `${x1}%`;
+      fEl.style.width = `${Math.max(1, x2 - x1)}%`;
+      fEl.className = "bar-fill" + (a.full_hit ? " full" : "");
+      nEl.style.left = `${((a.current + 1) / 2) * 100}%`;
+      dEl.textContent = `Drf: ${a.drift_pct.toFixed(1)}%`;
+      sEl.textContent = a.status;
+      sEl.className = "pill " + a.status.toLowerCase();
+    }
+
+    const testedCnt = s.buttons.filter(b => b.count > 0).length;
+    document.getElementById("btnCardTitle").textContent =
+      `Digital Buttons & Mechanical Switch Chatter (${testedCnt}/${s.buttons.length} Tested)`;
+
+    for (const b of s.buttons) {
+      const cell = document.getElementById(`bcell-${b.index}`);
+      const meta = document.getElementById(`bmeta-${b.index}`);
+      if (!cell) continue;
+      let cls = "pad-cell";
+      if (b.pressed) cls += " pressed";
+      else if (b.stuck || b.dead || b.chatter >= 2) cls += " fail";
+      else if (b.chatter === 1) cls += " warn";
+      else if (b.count > 0) cls += " tested";
+      cell.className = cls;
+      meta.textContent = `Hits: ${b.count} • ` + (b.chatter > 0 ? `Chat:${b.chatter} (${b.fastest_gap})` : b.fastest_gap);
+    }
+  } else if (currentTab === 1) {
+    const m = s.motion;
+    document.getElementById("imuSourceBadge").textContent = m.source;
+    drawHorizonCanvas(m);
+    document.getElementById("imuStatsList").innerHTML = `
+      <div><b>Gyro (rad/s):</b> X=${m.gx} &nbsp; Y=${m.gy} &nbsp; Z=${m.gz}</div>
+      <div><b>Accel (m/s²):</b> X=${m.ax} &nbsp; Y=${m.ay} &nbsp; Z=${m.az}</div>
+      <div><b>Attitude:</b> Pitch=${m.pitch}° &nbsp;|&nbsp; Roll=${m.roll}°</div>
+      <div><b>Rest Drift:</b> ${m.drift_dps} deg/s &nbsp;|&nbsp; <b>Peak:</b> ${m.peak_dps} deg/s</div>
+      <div><b>Sensor Grade:</b> <span class="pill ${m.status.toLowerCase()}">${m.status}</span></div>`;
+
+    const p = s.polling;
+    document.getElementById("pollHzBig").textContent = `${p.avg_hz || p.peak_hz} Hz`;
+    document.getElementById("kpiAvgHz").textContent = `${p.avg_hz} Hz`;
+    document.getElementById("kpiPeakHz").textContent = `${p.peak_hz} Hz`;
+    document.getElementById("kpiJitter").textContent = `${p.mean_ms} / ±${p.jitter_ms} ms`;
+    document.getElementById("kpiOutliers").textContent = String(p.outliers);
+    drawPollingCanvas(p.intervals);
+
+    for (const a of s.axes) {
+      const st = document.getElementById(`bd-steps-${a.index}`);
+      const br = document.getElementById(`bd-bar-${a.index}`);
+      const bt = document.getElementById(`bd-bits-${a.index}`);
+      if (!st) continue;
+      st.textContent = `${a.unique_steps} unique steps`;
+      br.style.width = `${Math.min(100, (a.bits / 11) * 100)}%`;
+      bt.textContent = `${a.bits.toFixed(2)}-bit (${a.span_pct.toFixed(0)}%)`;
+    }
+  } else if (currentTab === 2) {
+    document.getElementById("ps5TrigStatus").textContent = s.ps5.trigger_status;
+    snap.constants.ds5_triggers.forEach(m => {
+      const lb = document.getElementById(`l2p-${m}`);
+      const rb = document.getElementById(`r2p-${m}`);
+      if (lb) lb.classList.toggle("active-choice", s.ps5.l2_effect === m);
+      if (rb) rb.classList.toggle("active-choice", s.ps5.r2_effect === m);
+    });
+    const l2p = s.axes.length > 4 ? Math.round(((s.axes[4].current + 1) / 2) * 100) : 0;
+    const r2p = s.axes.length > 5 ? Math.round(((s.axes[5].current + 1) / 2) * 100) : 0;
+    document.getElementById("ps5L2Bar").style.width = `${l2p}%`;
+    document.getElementById("ps5L2Pct").textContent = `${l2p}%`;
+    document.getElementById("ps5R2Bar").style.width = `${r2p}%`;
+    document.getElementById("ps5R2Pct").textContent = `${r2p}%`;
+
+    const mb = document.getElementById("hwMicBtnBadge");
+    mb.textContent = s.ps5.hw_mic_muted ? "HW MicMute: PRESSED" : "HW MicMute: Released";
+    mb.className = "pill " + (s.ps5.hw_mic_muted ? "warn" : "");
+
+    const ab = document.getElementById("authBadge");
+    ab.textContent = s.auth_status;
+    ab.className = "pill " + s.auth_status.toLowerCase();
+    document.getElementById("inspectorTable").innerHTML = `
+      <tr><td><b>Verdict</b></td><td>${escapeHtml(s.auth_verdict)}</td></tr>
+      <tr><td><b>Board Revision</b></td><td>${escapeHtml(s.board_revision)} &nbsp;(${escapeHtml(s.bus)})</td></tr>
+      <tr><td><b>VID : PID</b></td><td>${escapeHtml(s.vid_pid)}</td></tr>
+      <tr><td><b>Firmware</b></td><td>${escapeHtml(s.firmware)} ${s.fw_build_date ? '(' + escapeHtml(s.fw_build_date) + ')' : ''}</td></tr>
+      <tr><td><b>Serial / MAC</b></td><td>${escapeHtml(s.serial)}</td></tr>
+      <tr><td><b>SDL2 GUID</b></td><td style="font-family:Consolas,monospace;font-size:11.5px">${escapeHtml(s.guid)}</td></tr>`;
+
+    const au = snap.audio;
+    document.getElementById("audioBusNotice").textContent = s.bus === "BT" ? "Bluetooth (USB Needed for Pad Audio)" : "USB Audio Ready";
+    document.getElementById("speakerStatusText").textContent = au.speaker_status;
+    const mBtn = document.getElementById("micToggleBtn");
+    mBtn.textContent = au.mic_running ? "Stop Mic Meter" : "Start Live Mic Meter";
+    mBtn.className = "btn " + (au.mic_running ? "danger" : "success");
+    document.getElementById("micStatusText").textContent = `${au.mic_device} ${au.mic_format ? '(' + au.mic_format + ')' : ''}`;
+    document.getElementById("micLevelBar").style.width = `${Math.round(au.mic_level * 100)}%`;
+  } else if (currentTab === 3) {
+    const tm = document.getElementById("btnTouchMouse");
+    tm.textContent = s.tools.touch_mouse ? "Enabled (M)" : "Disabled (M)";
+    tm.className = "btn sm " + (s.tools.touch_mouse ? "success" : "");
+    document.getElementById("valTouchSens").textContent = `${s.tools.touch_sens.toFixed(1)}x`;
+    if (canSyncInputs()) document.getElementById("rngTouchSens").value = s.tools.touch_sens;
+
+    const th = document.getElementById("btnTrigHaptics");
+    th.textContent = s.tools.trigger_haptics ? "Enabled" : "Disabled";
+    th.className = "btn sm " + (s.tools.trigger_haptics ? "success" : "");
+    document.getElementById("hapModeBalanced").classList.toggle("active-choice", s.tools.haptics_mode === "Balanced");
+    document.getElementById("hapModeSplit").classList.toggle("active-choice", s.tools.haptics_mode === "Split");
+
+    const hist = snap.qc_history || [];
+    document.getElementById("qcHistoryWrap").innerHTML = hist.length === 0
+      ? `<p style="color:var(--text-muted)">No QC runs saved for this controller yet. Click <b>Export Report</b> to record Baseline #1.</p>`
+      : `<table><tr><th>Timestamp</th><th>Mode</th><th>Verdict</th><th>Max Drift</th><th>Rec DZ</th><th>L-Circ</th><th>R-Circ</th><th>Avg Hz</th><th>Buttons</th></tr>` +
+        hist.slice().reverse().map(h => `<tr>
+          <td>${escapeHtml(h.timestamp)}</td><td>${escapeHtml(h.mode)}</td>
+          <td><span class="pill ${String(h.verdict).toLowerCase()}">${escapeHtml(h.verdict)}</span></td>
+          <td>${Number(h.max_drift_pct).toFixed(2)}%</td><td>${h.deadzone_pct}%</td>
+          <td>${h.left_circ_err != null ? h.left_circ_err + '%' : 'N/A'}</td>
+          <td>${h.right_circ_err != null ? h.right_circ_err + '%' : 'N/A'}</td>
+          <td>${h.avg_hz} Hz</td><td>${escapeHtml(h.buttons)}</td></tr>`).join("") + `</table>`;
+  } else if (currentTab === 4) {
+    const d = s.ds4;
+    const p = d.profile;
+
+    const runB = document.getElementById("ds4RunBadge");
+    runB.textContent = d.output_type;
+    runB.className = "pill " + (d.active ? "pass" : "");
+    const stBtn = document.getElementById("ds4StartBtn");
+    stBtn.textContent = d.active ? "Stop DS4Windows Service" : "Start DS4Windows Service";
+    stBtn.className = "btn " + (d.active ? "danger" : "success");
+
+    document.getElementById("ds4OutX360").classList.toggle("active-choice", p.output_mode === "Xbox 360");
+    document.getElementById("ds4OutDS4").classList.toggle("active-choice", p.output_mode === "DualShock 4");
+    document.getElementById("ds4DriverInfo").innerHTML =
+      `<b>ViGEmBus Status:</b> ${escapeHtml(d.driver_status)}<br><b>HidHide Cloaking:</b> ${escapeHtml(snap.system.hidhide_status)}<br><b>DSX Coexistence:</b> Atomic DualSense Compositor Active (Zero Trigger/LED Collisions)`;
+    document.getElementById("ds4StatusMsg").textContent = d.status_msg;
+
+    if (canSyncInputs()) {
+      const pSel = document.getElementById("ds4ProfileSelect");
+      pSel.innerHTML = d.profile_names.map((nm, i) => `<option value="${i}">${escapeHtml(nm)}</option>`).join("");
+      pSel.value = String(d.prof_idx);
+
+      document.getElementById("lsCurveSelect").value = p.ls_curve;
+      document.getElementById("rsCurveSelect").value = p.rs_curve;
+      document.getElementById("rngLsDz").value = p.ls_deadzone;
+      document.getElementById("rngLsAdz").value = p.ls_anti_deadzone;
+      document.getElementById("rngLsMax").value = p.ls_max_zone;
+      document.getElementById("rngLsSens").value = p.ls_sensitivity;
+      document.getElementById("rngRsDz").value = p.rs_deadzone;
+      document.getElementById("rngRsAdz").value = p.rs_anti_deadzone;
+      document.getElementById("rngRsMax").value = p.rs_max_zone;
+      document.getElementById("rngRsSens").value = p.rs_sensitivity;
+      document.getElementById("rngL2Dz").value = p.l2_deadzone;
+      document.getElementById("rngR2Dz").value = p.r2_deadzone;
+      document.getElementById("rngTrigSens").value = p.trigger_sensitivity;
+
+      document.getElementById("ds4GyroMode").value = p.gyro_mode;
+      document.getElementById("rngGyroSens").value = p.gyro_sensitivity;
+      document.getElementById("chkGyroInv").checked = p.gyro_invert_y;
+      document.getElementById("ds4TouchMode").value = p.touchpad_mode;
+      document.getElementById("rngDs4TpSens").value = p.touchpad_sens;
+      document.getElementById("ds4LedMode").value = p.lightbar_mode;
+      document.getElementById("rngRumbleBoost").value = p.rumble_boost;
+      document.getElementById("chkShiftMedia").checked = p.shift_share_media;
+      document.getElementById("ds4IdleMin").value = String(p.idle_disconnect_min);
+    }
+
+    document.getElementById("valLsDz").textContent = `${Math.round(p.ls_deadzone * 100)}%`;
+    document.getElementById("valLsAdz").textContent = `${Math.round(p.ls_anti_deadzone * 100)}%`;
+    document.getElementById("valLsMax").textContent = `${Math.round(p.ls_max_zone * 100)}%`;
+    document.getElementById("valLsSens").textContent = `${p.ls_sensitivity.toFixed(2)}x`;
+    document.getElementById("valRsDz").textContent = `${Math.round(p.rs_deadzone * 100)}%`;
+    document.getElementById("valRsAdz").textContent = `${Math.round(p.rs_anti_deadzone * 100)}%`;
+    document.getElementById("valRsMax").textContent = `${Math.round(p.rs_max_zone * 100)}%`;
+    document.getElementById("valRsSens").textContent = `${p.rs_sensitivity.toFixed(2)}x`;
+    document.getElementById("valL2Dz").textContent = `${Math.round(p.l2_deadzone * 100)}%`;
+    document.getElementById("valR2Dz").textContent = `${Math.round(p.r2_deadzone * 100)}%`;
+    document.getElementById("valTrigSens").textContent = `${p.trigger_sensitivity.toFixed(2)}x`;
+    document.getElementById("valGyroSens").textContent = `${p.gyro_sensitivity.toFixed(1)}x`;
+    document.getElementById("valDs4TpSens").textContent = `${p.touchpad_sens.toFixed(1)}x`;
+    document.getElementById("valRumbleBoost").textContent = `${Math.round(p.rumble_boost * 100)}%`;
+
+    document.getElementById("ds4OutLS").textContent = `${d.out_ls[0].toFixed(2)}, ${d.out_ls[1].toFixed(2)}`;
+    document.getElementById("ds4OutRS").textContent = `${d.out_rs[0].toFixed(2)}, ${d.out_rs[1].toFixed(2)}`;
+    document.getElementById("ds4OutL2").textContent = `${(d.out_l2 * 100).toFixed(1)}%`;
+    document.getElementById("ds4OutR2").textContent = `${(d.out_r2 * 100).toFixed(1)}%`;
+    document.getElementById("ds4OutBtns").textContent = d.out_buttons.length ? d.out_buttons.join(", ") : "None";
+    document.getElementById("ds4GameRumbleBadge").textContent = `Game Rumble: L=${d.game_rumble[0]} R=${d.game_rumble[1]}`;
+
+    if (currentDs4Sub === 1) {
+      const lx = s.sticks[0] ? s.sticks[0].x : 0, ly = s.sticks[0] ? s.sticks[0].y : 0;
+      const rx = s.sticks[1] ? s.sticks[1].x : 0, ry = s.sticks[1] ? s.sticks[1].y : 0;
+      drawCurveCanvas("lsCurveCanvas", d.ls_curve_pts, p.ls_deadzone, p.ls_max_zone, lx, ly, d.out_ls[0], d.out_ls[1]);
+      drawCurveCanvas("rsCurveCanvas", d.rs_curve_pts, p.rs_deadzone, p.rs_max_zone, rx, ry, d.out_rs[0], d.out_rs[1]);
+    } else if (currentDs4Sub === 3) {
+      document.getElementById("remapSelectedLbl").textContent = d.selected_btn;
+      const curT = (p.remaps && p.remaps[d.selected_btn]) ? p.remaps[d.selected_btn] : "Default (1:1)";
+      document.getElementById("remapCurrentTarget").textContent = curT;
+
+      for (const spot of SVG_BUTTON_SPOTS) {
+        const el = document.getElementById(`remap-btn-${spot.id}`);
+        if (!el) continue;
+        const isSel = d.selected_btn === spot.id;
+        const isMapped = p.remaps && p.remaps[spot.id];
+        el.setAttribute("fill", isSel ? "#d97706" : (isMapped ? "#15803d" : "#0f172a"));
+        el.setAttribute("stroke", isSel ? "#fde047" : (isMapped ? "#4ade80" : "#64748b"));
+      }
+      document.querySelectorAll("#remapTargetsGrid button").forEach(btn => {
+        btn.classList.toggle("active-choice", btn.getAttribute("data-target") === curT);
+      });
+      const entries = Object.entries(p.remaps || {});
+      document.getElementById("activeRemapsSummary").textContent = entries.length
+        ? "Active Remaps: " + entries.map(([k, v]) => `${k} → ${v}`).join("  |  ")
+        : "No custom remaps active (all buttons 1:1).";
+    }
+  } else if (currentTab === 5 && canSyncInputs()) {
+    const st = snap.settings;
+    document.getElementById("setChatterGap").value = st.chatter_gap_ms;
+    document.getElementById("valChatterGap").textContent = `${st.chatter_gap_ms.toFixed(1)} ms`;
+    document.getElementById("setChatterHold").value = st.chatter_max_hold_ms;
+    document.getElementById("valChatterHold").textContent = `${st.chatter_max_hold_ms} ms`;
+    document.getElementById("setDriftWarn").value = st.stick_drift_warn_pct;
+    document.getElementById("setDriftFail").value = st.stick_drift_fail_pct;
+    document.getElementById("setGyroFail").value = st.gyro_drift_fail_dps;
+    document.getElementById("setAutoCloak").checked = st.auto_cloak_hidhide;
+    document.getElementById("setAutoOpenHtml").checked = st.auto_open_html_report;
+    document.getElementById("setUiScale").value = String(st.ui_scale_pct);
+  }
+}
+
+/* ---------- KEYBOARD SHORTCUTS & STARTUP ---------- */
+window.addEventListener("keydown", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+  if (e.key >= "1" && e.key <= "7") switchTab(parseInt(e.key) - 1);
+  else if (e.key === "a" || e.key === "A") { switchTab(0); apiAction("auto_self"); }
+  else if (e.key === "g" || e.key === "G") { switchTab(0); apiAction("guided_full"); }
+  else if (e.key === "Escape") apiAction("stop_auto");
+  else if (e.key === " ") { e.preventDefault(); apiAction("calib"); }
+  else if (e.key === "v" || e.key === "V") apiAction("rumble");
+  else if (e.key === "m" || e.key === "M") apiAction("toggle_mouse");
+  else if (e.key === "r" || e.key === "R") apiAction("reset");
+  else if (e.key === "Enter") apiAction("export_report");
+});
+
+window.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("liveSvgContainer").innerHTML = buildControllerSVG("live", false);
+  document.getElementById("remapSvgContainer").innerHTML = buildControllerSVG("remap", true);
+});
+
+window.addEventListener("pywebviewready", async () => {
+  await refreshSystemInfo();
+  setInterval(async () => {
+    if (pollInFlight || !window.pywebview || !window.pywebview.api) return;
+    pollInFlight = true;
+    try {
+      const snap = await window.pywebview.api.get_state();
+      if (snap) renderState(snap);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      pollInFlight = false;
+    }
+  }, 16);
+});

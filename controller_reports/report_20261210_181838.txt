@@ -1,0 +1,31 @@
+====================================================================================
+CONTROLLER DIAGNOSTIC REPORT | MODE: MANUAL | VERDICT: WARN
+====================================================================================
+Device       : DualSense Wireless Controller (PS5/BT) | VID:PID 054C:0CE6 | Board BDM-050
+Firmware     : 0x0110002A (Jul  4 2025 10:10:32)
+Authenticity : Official Sony DualSense (PS5) [BDM-050 | FW 0x110002A] (054C:0CE6)
+Serial / GUID: 14:3A:9A:AE:AD:A1 | 030057564c050000e60c000000006800
+Power/Rumble : 85% (Discharging) | Rumble: Untested
+Polling Rate : Avg 0.0 Hz | Peak 0.0 Hz | Mean 0.0 ms | Jitter 0.0 ms | Spikes 0
+6-Axis Motion: Gyro=True Drift=0.0 deg/s Peak=2.1 deg/s [WARN]
+Deadzone Rec : 3% | Coverage: Btn 0/17 | Axes 0/6
+------------------------------------------------------------------------------------
+Axis      Type        Rest  Drift% Jitter%     Min     Max   Bits Status
+#0 LX    Stick     +0.000   0.00%   0.00%   +0.00   +0.00   0.0b   WARN
+#1 LY    Stick     +0.000   0.00%   0.00%   +0.00   +0.04   0.0b   WARN
+#2 RX    Stick     +0.000   0.00%   0.00%   -0.00   +0.00   0.0b   WARN
+#3 RY    Stick     +0.000   0.00%   0.00%   +0.00   +0.01   0.0b   WARN
+#4 L2    Trigger   -1.000   0.00%   0.00%   -1.00   -1.00   0.0b   WARN
+#5 R2    Trigger   -1.000   0.00%   0.00%   -1.00   -1.00   0.0b   WARN
+------------------------------------------------------------------------------------
+FINDINGS:
+  [WARN] Resting drift calibration was skipped.
+  [WARN] Axis #0 (LX) did not reach full [-1, +1] travel ([+0.00, +0.00]).
+  [WARN] Axis #1 (LY) did not reach full [-1, +1] travel ([+0.00, +0.04]).
+  [WARN] Axis #2 (RX) did not reach full [-1, +1] travel ([-0.00, +0.00]).
+  [WARN] Axis #3 (RY) did not reach full [-1, +1] travel ([+0.00, +0.01]).
+  [WARN] Axis #4 (L2) did not reach full [-1, +1] travel ([-1.00, -1.00]).
+  [WARN] Axis #5 (R2) did not reach full [-1, +1] travel ([-1.00, -1.00]).
+  [WARN] Untested button(s): B0 Cross, B1 Circle, B2 Square, B3 Triangle, B4 Create, B5 PS, B6 Options, B7 L3, B8 R3, B9 L1, B10 R1, B11 D-Up, B12 D-Down, B13 D-Left, B14 D-Right, B15 TouchClk, B16 MicMute.
+  [WARN] Touchpad surface swiped 0/4 corners.
+====================================================================================
