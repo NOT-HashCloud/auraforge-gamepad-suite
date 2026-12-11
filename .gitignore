@@ -1,0 +1,9 @@
+build/
+dist/
+installer_out/
+__pycache__/
+*.pyc
+controller_reports/
+*.log
+auraforge_source_bundle.txt
+lint_report.txt
