@@ -1,0 +1,4 @@
+[package]
+name = "auraforge-engine"
+version.workspace = true
+edition.workspace = true

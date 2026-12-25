@@ -1,0 +1,6 @@
+{
+  "platform": "windows-desktop-egui",
+  "style": "monochrome",
+  "chart": ".unslop-anything/chart.md",
+  "min_contrast_ratio": 4.5
+}

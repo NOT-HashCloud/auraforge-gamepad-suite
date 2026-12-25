@@ -8,3 +8,5 @@ controller_reports/
 auraforge_source_bundle.txt
 lint_report.txt
 auraforge_source_bundle*.txt
+rust/target/
+rust_bundle.txt

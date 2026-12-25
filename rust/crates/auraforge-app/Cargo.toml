@@ -1,0 +1,8 @@
+[package]
+name = "auraforge-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+auraforge-protocol = { path = "../auraforge-protocol" }
+auraforge-engine = { path = "../auraforge-engine" }

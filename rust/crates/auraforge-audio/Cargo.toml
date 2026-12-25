@@ -1,0 +1,4 @@
+[package]
+name = "auraforge-audio"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,4 @@
+[package]
+name = "auraforge-drivers"
+version.workspace = true
+edition.workspace = true
