@@ -11,6 +11,7 @@ import json
 import math
 import platform
 import sys
+import threading
 import webbrowser
 from pathlib import Path
 
@@ -281,10 +282,16 @@ def write_report_bundle(
         (reports_dir / f"report_{stamp}.txt").write_text(txt_report, encoding="utf-8")
 
     if auto_open_html:
-        try:
-            webbrowser.open(html_path.resolve().as_uri())
-        except Exception:
-            pass
+        uri = html_path.resolve().as_uri()
+
+        def _open_async() -> None:
+            try:
+                webbrowser.open(uri)
+            except Exception:
+                pass
+
+        # Launching a browser can block 100 ms - 1 s; never do it on the 1000 Hz polling thread.
+        threading.Thread(target=_open_async, daemon=True).start()
     return str(html_path)
 
 

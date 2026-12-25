@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import array
 import ctypes
+import json
 import math
 import subprocess
 import sys
@@ -209,6 +210,7 @@ class SDL2Bridge:
 
 
 class Win32InputBridge:
+    MOUSEEVENTF_MOVE = 0x0001
     MOUSEEVENTF_LEFTDOWN = 0x0002
     MOUSEEVENTF_LEFTUP = 0x0004
     MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -239,9 +241,11 @@ class Win32InputBridge:
                 self.u32.GetCursorPos.argtypes = [ctypes.POINTER(self._POINT)]
                 self.u32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
                 self.u32.mouse_event.argtypes = [
-                    ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_size_t
+                    ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_size_t
                 ]
                 self.u32.keybd_event.argtypes = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint, ctypes.c_size_t]
+                self.u32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+                self.u32.MapVirtualKeyW.restype = ctypes.c_uint
                 self.available = True
             except Exception:
                 self.available = False
@@ -256,9 +260,9 @@ class Win32InputBridge:
             return
         self._rem_x -= ix
         self._rem_y -= iy
-        pt = self._POINT()
-        if self.u32.GetCursorPos(ctypes.byref(pt)):
-            self.u32.SetCursorPos(pt.x + ix, pt.y + iy)
+        # Relative injected motion is seen by games that read Raw Input.
+        # SetCursorPos only moved the desktop cursor, so Gyro Aim did nothing in-game.
+        self.u32.mouse_event(self.MOUSEEVENTF_MOVE, ix, iy, 0, 0)
 
     def move_relative(self, dx: int, dy: int) -> None:
         self.move_relative_float(float(dx), float(dy))
@@ -281,21 +285,34 @@ class Win32InputBridge:
         vk = self.VK_MAP[key_name]
         if down and vk not in self._held_vks:
             self._held_vks.add(vk)
-            self.u32.keybd_event(vk, 0, 0, 0)
+            self.u32.keybd_event(vk, self._scan(vk), 0, 0)
         elif not down and vk in self._held_vks:
             self._held_vks.discard(vk)
-            self.u32.keybd_event(vk, 0, self.KEYEVENTF_KEYUP, 0)
+            self.u32.keybd_event(vk, self._scan(vk), self.KEYEVENTF_KEYUP, 0)
+
+    _NO_SCAN_VKS = frozenset({0x25, 0x26, 0x27, 0x28, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB3})
+
+    def _scan(self, vk: int) -> int:
+        """Hardware scan code so scan-code / DirectInput games see remapped keys (was always 0).
+        Arrow and media keys are 'extended' keys: keep 0 so they are not misread as letters."""
+        if vk in self._NO_SCAN_VKS:
+            return 0
+        try:
+            return int(self.u32.MapVirtualKeyW(vk, 0)) & 0xFF
+        except Exception:
+            return 0
 
     def tap_key(self, key_name: str) -> None:
         if self.available and key_name in self.VK_MAP:
             vk = self.VK_MAP[key_name]
-            self.u32.keybd_event(vk, 0, 0, 0)
-            self.u32.keybd_event(vk, 0, self.KEYEVENTF_KEYUP, 0)
+            sc = self._scan(vk)
+            self.u32.keybd_event(vk, sc, 0, 0)
+            self.u32.keybd_event(vk, sc, self.KEYEVENTF_KEYUP, 0)
 
     def release_all(self) -> None:
         for vk in list(self._held_vks):
             try:
-                self.u32.keybd_event(vk, 0, self.KEYEVENTF_KEYUP, 0)
+                self.u32.keybd_event(vk, self._scan(vk), self.KEYEVENTF_KEYUP, 0)
             except Exception:
                 pass
         self._held_vks.clear()
@@ -557,6 +574,46 @@ class HidHideManager:
         self.cli_path: Path | None = next((p for p in self.DEFAULT_PATHS if p.exists()), None)
         self.cloaked_instances: set[str] = set()
         self.last_status: str = "HidHide Installed" if self.cli_path else "HidHide Not Installed (Optional)"
+        self._restore_after_crash()
+
+    @staticmethod
+    def _state_file() -> Path | None:
+        try:
+            from core.settings import get_appdata_dir
+            return get_appdata_dir() / "hidhide_state.json"
+        except Exception:
+            return None
+
+    def _persist_state(self) -> None:
+        sf = self._state_file()
+        if sf is None:
+            return
+        try:
+            if self.cloaked_instances:
+                sf.write_text(json.dumps(sorted(self.cloaked_instances)), encoding="utf-8")
+            elif sf.exists():
+                sf.unlink()
+        except Exception:
+            pass
+
+    def _restore_after_crash(self) -> None:
+        """A crash while cloaked left the physical pad hidden from EVERY game (even after reboot). Undo it."""
+        sf = self._state_file()
+        if sf is None or not sf.exists() or not self.available:
+            return
+        try:
+            leftovers = json.loads(sf.read_text(encoding="utf-8"))
+        except Exception:
+            leftovers = []
+        if isinstance(leftovers, list) and leftovers:
+            self.cloaked_instances = {str(x) for x in leftovers}
+            self.uncloak_all()
+            self.last_status = "Restored controller visibility left hidden by a previous session"
+        else:
+            try:
+                sf.unlink()
+            except Exception:
+                pass
 
     @property
     def available(self) -> bool:
@@ -583,8 +640,10 @@ class HidHideManager:
         p = hid_path.strip()
         if p.startswith("\\\\?\\"):
             p = p[4:]
+        # Strip ONLY the trailing interface-class GUID. Bluetooth paths contain an earlier
+        # '#{00001124-...}' service GUID, so splitting on the FIRST '#{' produced just "HID".
         if "#{" in p:
-            p = p.split("#{", 1)[0]
+            p = p.rsplit("#{", 1)[0]
         return p.replace("#", "\\").upper()
 
     def cloak_device(self, hid_path: str) -> bool:
@@ -595,8 +654,9 @@ class HidHideManager:
         inst = self.hid_path_to_instance_id(hid_path)
         ok, msg = self._run("--dev-hide", inst)
         if ok:
-            self._run("--cloak-on")
             self.cloaked_instances.add(inst)
+            self._persist_state()
+            self._run("--cloak-on")
             self.last_status = f"Cloaked physical pad ({inst[:26]}..)"
             return True
         self.last_status = f"HidHide cloak failed: {msg[:40]}"
@@ -609,6 +669,7 @@ class HidHideManager:
             self._run("--dev-unhide", inst)
         self._run("--cloak-off")
         self.cloaked_instances.clear()
+        self._persist_state()
         self.last_status = "Uncloaked all devices"
 
 

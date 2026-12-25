@@ -33,6 +33,9 @@ DS4_TOUCH_MODES = ["Mouse + Scroll", "DS4 Passthrough", "Swipe Shortcuts", "Disa
 DS4_LIGHTBAR_MODES = ["DSX Manual", "Battery", "Profile Blue", "Rainbow", "Off"]
 DS4_IDLE_OPTIONS = [0, 5, 10, 15, 30]
 
+# Gyro Mouse / Gyro Aim: cursor pixels per radian of controller rotation at 1.0x sensitivity.
+GYRO_PX_PER_RAD = 1500.0
+
 DS4_REMAP_TARGETS = [
     "Default (1:1)",
     "Cross / A",
@@ -272,12 +275,16 @@ class DS4WindowsEmulator:
         self._idle_since: float = time.perf_counter()
         self._remap_mouse_l = False
         self._remap_mouse_r = False
+        self._last_sess = None
+        self._last_frame_ts: float = 0.0
 
     def start(self, output_mode: str, hid_device_path: str = "", auto_cloak: bool = True) -> None:
         self.stop()
         self.active = True
         self.started_at = time.perf_counter()
         self._idle_since = self.started_at
+        self._last_frame_ts = 0.0
+        self._pending_rumble = None
 
         if auto_cloak and self.hidhide and self.hidhide.available and hid_device_path:
             self.hidhide.cloak_device(hid_device_path)
@@ -317,8 +324,16 @@ class DS4WindowsEmulator:
             self.win_input.set_right(False)
             self._remap_mouse_r = False
         self.win_input.release_all()
-        if sess is not None:
-            sess.stop_rumble_safe()
+        self._pending_rumble = None
+        self.last_rumble_from_game = (0, 0)
+        # Game rumble is now held until the game changes it, so ALWAYS stop it here,
+        # even when stop() is called by start() (profile switch) without a session.
+        target = sess if sess is not None else self._last_sess
+        if target is not None:
+            try:
+                target.stop_rumble_safe()
+            except Exception:
+                pass
         if self.pad is not None:
             try:
                 self.pad.reset()
@@ -351,6 +366,7 @@ class DS4WindowsEmulator:
     def process_frame(self, sess: "ControllerSession", profile: DS4Profile, now: float) -> None:
         if not self.active:
             return
+        self._last_sess = sess
 
         # 1) Forward game rumble atomically through ControllerSession -> DualSenseCompositor
         if self._pending_rumble is not None:
@@ -358,7 +374,8 @@ class DS4WindowsEmulator:
             self._pending_rumble = None
             boost = profile.rumble_boost
             if low > 0.01 or high > 0.01:
-                sess.send_rumble_pulse(min(1.0, low * boost), min(1.0, high * boost), 250)
+                # duration 0 = hold until the game sends a new value (games only notify on change)
+                sess.send_rumble_pulse(min(1.0, low * boost), min(1.0, high * boost), 0)
             else:
                 sess.stop_rumble_safe()
 
@@ -384,13 +401,23 @@ class DS4WindowsEmulator:
         sr2 = shape_trigger_value(raw_r2, profile.r2_deadzone, profile.trigger_sensitivity)
 
         # 4) 6-Axis Gyroscope Aiming / Mouse / Steering Wheel (with sub-pixel float smoothing)
+        frame_dt = 0.0 if self._last_frame_ts <= 0.0 else max(0.0, min(0.02, now - self._last_frame_ts))
+        self._last_frame_ts = now
         if sess.motion.gyro_supported and profile.gyro_mode != "Off":
             gx, gy, _gz = sess.motion.gyro
             g_sens = profile.gyro_sensitivity
             if profile.gyro_mode == "Gyro Mouse" or (profile.gyro_mode == "Gyro Aim (L2)" and sl2 > 0.22):
-                mdx = (-gy * 14.0) * g_sens
-                mdy = (-gx * 14.0) * g_sens * (-1.0 if profile.gyro_invert_y else 1.0)
-                self.win_input.move_relative_float(mdx, mdy)
+                # Integrate angular velocity over real elapsed time. The old code added a fixed step
+                # every loop (~1000/s) while the sensor updates ~250/s, so each sample was applied ~4x
+                # and cursor speed depended on CPU load.
+                gyro_dz = 0.02  # rad/s (~1.1 deg/s) resting-noise floor
+                gx_f = 0.0 if abs(gx) < gyro_dz else gx
+                gy_f = 0.0 if abs(gy) < gyro_dz else gy
+                px_per_rad = GYRO_PX_PER_RAD * g_sens
+                mdx = (-gy_f * px_per_rad) * frame_dt
+                mdy = (-gx_f * px_per_rad) * frame_dt * (-1.0 if profile.gyro_invert_y else 1.0)
+                if mdx or mdy:
+                    self.win_input.move_relative_float(mdx, mdy)
             elif profile.gyro_mode == "Gyro Steer (LX)":
                 steer = max(-1.0, min(1.0, (sess.motion.roll_deg / 45.0) * g_sens))
                 if abs(steer) > abs(slx):
@@ -409,6 +436,16 @@ class DS4WindowsEmulator:
                 pressed_labels.add("D-Left")
             elif hx == 1:
                 pressed_labels.add("D-Right")
+
+        # L2 / R2 remaps: a remapped trigger fires its action past 35% pull and stops driving the
+        # analog virtual trigger (DS4Windows behaviour). Un-remapped triggers stay fully analog.
+        trig_remapped: set[str] = set()
+        for t_lbl, t_val in (("L2", sl2), ("R2", sr2)):
+            t_rule = profile.remaps.get(t_lbl)
+            if t_rule and t_rule != "Default (1:1)":
+                trig_remapped.add(t_lbl)
+                if t_val > 0.35:
+                    pressed_labels.add(t_lbl)
 
         any_activity = (
             bool(pressed_labels) or abs(slx) > 0.05 or abs(sly) > 0.05
@@ -449,7 +486,7 @@ class DS4WindowsEmulator:
             "D-Left": "D-Left", "D-Right": "D-Right",
             "A": "Cross", "B": "Circle", "X": "Square", "Y": "Triangle",
             "LB": "L1", "RB": "R1", "LS": "L3", "RS": "R3",
-            "Back": "Share", "Start": "Options", "Guide": "PS",
+            "Back": "Share", "Create": "Share", "Start": "Options", "Guide": "PS",
         }
         media_map = {
             "Media: Play/Pause": "MediaPlay",
@@ -490,6 +527,10 @@ class DS4WindowsEmulator:
             if not shift_held or k_name not in ("VolUp", "VolDown", "MediaNext", "MediaPrev"):
                 self.win_input.set_key(k_name, k_name in active_keys)
 
+        if "L2" in trig_remapped:
+            sl2 = 1.0 if "L2" in virtual_btns else 0.0
+        if "R2" in trig_remapped:
+            sr2 = 1.0 if "R2" in virtual_btns else 0.0
         self.out_ls = (slx, sly)
         self.out_rs = (srx, sry)
         self.out_l2 = sl2

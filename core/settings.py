@@ -36,11 +36,51 @@ def get_appdata_dir() -> Path:
     return p
 
 
+def _windows_documents_dir() -> Path | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        # CSIDL_PERSONAL (5): the user's real Documents folder (follows OneDrive redirection)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
+            return Path(buf.value)
+    except Exception:
+        pass
+    return None
+
+
+def _is_writable_dir(p: Path) -> bool:
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        probe = p / ".af_write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except Exception:
+        return False
+
+
 def get_default_reports_dir() -> Path:
-    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
-    out = base / "controller_reports"
-    out.mkdir(parents=True, exist_ok=True)
-    return out
+    """
+    Dev run (python main.py): <project>/controller_reports, exactly as before.
+    Installed build: the .exe lives in Program Files, which normal users cannot write to.
+    The old code did mkdir() there unguarded, so a fresh install crashed on first launch.
+    """
+    candidates: list[Path] = []
+    if not getattr(sys, "frozen", False):
+        candidates.append(Path(__file__).resolve().parent.parent / "controller_reports")
+    docs = _windows_documents_dir()
+    if docs is not None:
+        candidates.append(docs / "AURAForge Reports")
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "AURAForge" / "reports")
+    candidates.append(Path.home() / "AURAForge Reports")
+    for cand in candidates:
+        if _is_writable_dir(cand):
+            return cand
+    return candidates[-1]
 
 
 @dataclass
@@ -67,12 +107,9 @@ class AppSettings:
 
     def resolve_reports_dir(self) -> Path:
         if self.reports_dir:
-            try:
-                p = Path(self.reports_dir)
-                p.mkdir(parents=True, exist_ok=True)
+            p = Path(self.reports_dir)
+            if p.is_dir() or _is_writable_dir(p):
                 return p
-            except Exception:
-                pass
         return get_default_reports_dir()
 
     @classmethod

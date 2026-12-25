@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -24,13 +25,16 @@ from core import configure_sdl_environment
 configure_sdl_environment()
 
 import webview
-from core.diagnostics import ControllerManager
+from core.diagnostics import ControllerManager, log_runtime_error
 from core.driver_setup import (
     check_hidhide_status,
     check_vigembus_status,
     check_webview2_status,
     install_or_download_driver,
 )
+
+
+PROFILE_EDIT_ACTIONS = {"ds4_update_profile", "ds4_set_remap", "ds4_remove_remap", "ds4_clear_remaps"}
 
 
 def resolve_ui_index() -> Path:
@@ -108,18 +112,29 @@ class DesktopApi:
         return {"ok": True, "path": path}
 
     def run_action(self, action: str, value=None) -> dict:
-        with self._mgr._lock:
-            sess = self._mgr.active_session
+        """Exceptions used to vanish inside the WebView (debug=False); now they are logged and returned."""
+        try:
+            return self._run_action(action, value)
+        except Exception as exc:
+            log_runtime_error(f"run_action({action!r})")
+            return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+
+    def _run_action(self, action: str, value=None) -> dict:
+        # Audio work (mixer init, tone synthesis, mic thread join) takes 50-600 ms:
+        # read what we need under the lock, then do the slow part WITHOUT stalling 1000 Hz polling.
+        if action in ("audio_tone", "mic_toggle"):
+            with self._mgr._lock:
+                a_sess = self._mgr.active_session
+                fam = a_sess.family if a_sess else ""
+                bus = a_sess.bus if a_sess else ""
             if action == "audio_tone":
-                fam = sess.family if sess else ""
-                bus = sess.bus if sess else ""
                 msg = self._mgr.audio.play_stereo_test(family=fam, bus=bus)
                 return {"ok": True, "message": msg}
-            if action == "mic_toggle":
-                fam = sess.family if sess else ""
-                bus = sess.bus if sess else ""
-                self._mgr.mic.toggle(family=fam, bus=bus)
-                return {"ok": True}
+            self._mgr.mic.toggle(family=fam, bus=bus)
+            return {"ok": True}
+
+        with self._mgr._lock:
+            sess = self._mgr.active_session
 
             if not sess:
                 return {"ok": False, "message": "No controller connected"}
@@ -227,6 +242,10 @@ class DesktopApi:
             elif action == "ds4_clear_remaps":
                 sess.active_ds4_profile.remaps.clear()
 
+            if action in PROFILE_EDIT_ACTIONS:
+                # Debounced autosave: the housekeeping thread writes ~0.8 s after the last edit.
+                sess._profiles_dirty_since = time.perf_counter()
+
         return {"ok": True}
 
 
@@ -247,7 +266,7 @@ def main() -> None:
             min_size=(1120, 740),
             background_color="#0b1120",
         )
-        webview.start(debug=False, http_server=True)
+        webview.start(debug=os.environ.get("AURAFORGE_DEBUG") == "1", http_server=True)
     finally:
         mgr.shutdown()
 

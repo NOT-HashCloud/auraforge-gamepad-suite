@@ -817,6 +817,7 @@ function renderState(snap) {
     document.getElementById("emptyState").classList.remove("hidden");
     document.getElementById("connectedViews").classList.add("hidden");
     document.getElementById("transportBanner").classList.add("hidden");
+    document.getElementById("statusBanner").classList.add("hidden");
     return;
   }
 
@@ -1231,6 +1232,10 @@ function previewRadialStick(rx, ry, dz, adz, maxZ, sens, curve) {
 /* ---------- KEYBOARD SHORTCUTS & STARTUP ---------- */
 window.addEventListener("keydown", (e) => {
   if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+  // Ctrl/Alt combos (Ctrl+R reload, Ctrl+A select-all) must not fire Reset / Auto-Test.
+  if (e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
+  // Space/Enter on a focused button already clicks it; don't ALSO calibrate / export.
+  if ((e.key === " " || e.key === "Enter") && e.target && e.target.tagName === "BUTTON") return;
   if (e.key >= "1" && e.key <= "7") switchTab(parseInt(e.key) - 1);
   else if (e.key === "a" || e.key === "A") { switchTab(0); apiAction("auto_self"); }
   else if (e.key === "g" || e.key === "G") { switchTab(0); apiAction("guided_full"); }

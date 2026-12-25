@@ -9,6 +9,7 @@ DefaultGroupName=AURAForge Gamepad Suite
 OutputDir=installer_out
 OutputBaseFilename=AURAForge_Setup
 SetupIconFile=assets\auraforge.ico
+UninstallDisplayIcon={app}\AURAForge.exe
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern

@@ -321,6 +321,7 @@ class DualSenseCompositor:
                     raw = d.read(128)
                     if raw and len(raw) >= 32:
                         d.close()
+                        d = None
                         return True
                     time.sleep(0.004)
             except Exception:
@@ -610,7 +611,11 @@ class DualSenseCompositor:
         r_byte = max(0, min(255, int(round(high * 255.0))))
         now = time.perf_counter()
         self.state.game_rumble = (l_byte, r_byte)
-        self.state.game_rumble_until = now + max(0.05, duration_ms / 1000.0) if (l_byte or r_byte) else 0.0
+        # duration_ms <= 0 means "hold until the next update" (ViGEmBus game-rumble semantics).
+        if (l_byte or r_byte) and duration_ms > 0:
+            self.state.game_rumble_until = now + max(0.05, duration_ms / 1000.0)
+        else:
+            self.state.game_rumble_until = 0.0
         return self._flush_output(now)
 
     def stop_rumble(self) -> None:

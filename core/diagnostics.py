@@ -85,6 +85,38 @@ EV_TP_MOTION = getattr(pygame, "CONTROLLERTOUCHPADMOTION", None)
 EV_TP_UP = getattr(pygame, "CONTROLLERTOUCHPADUP", None)
 EV_BATTERY = getattr(pygame, "JOYBATTERYUPDATED", None)
 
+_ERR_LAST: dict[str, float] = {}
+
+
+def log_runtime_error(where: str) -> None:
+    """
+    Rate-limited traceback logger (max once per 5 s per unique error).
+    Previously every exception in the polling loop was swallowed with 'pass', so bugs were invisible.
+    Writes to the console AND to %APPDATA%/AURAForge/logs/runtime_errors.log.
+    """
+    import traceback
+    tb = traceback.format_exc()
+    last_line = tb.strip().splitlines()[-1] if tb.strip() else ""
+    sig = where + "|" + last_line
+    now = time.perf_counter()
+    if now - _ERR_LAST.get(sig, -999.0) < 5.0:
+        return
+    _ERR_LAST[sig] = now
+    stamp = datetime.datetime.now().isoformat(timespec="seconds")
+    block = f"[{stamp}] ERROR in {where}\n{tb}\n"
+    try:
+        sys.stderr.write(block)
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        log_dir = get_appdata_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / "runtime_errors.log", "a", encoding="utf-8") as fh:
+            fh.write(block)
+    except Exception:
+        pass
+
 REMAP_SVG_ALIAS = {
     "A": "Cross", "B": "Circle", "X": "Square", "Y": "Triangle",
     "LB": "L1", "RB": "R1", "LS": "L3", "RS": "R3",
@@ -449,6 +481,9 @@ class ControllerSession:
         self._prev_hid_fingers: set[int] = set()
         self._last_hid_probe_ts: float = 0.0
         self._last_usb_upgrade_check: float = 0.0
+        self._last_usb_scan_ts: float = 0.0
+        self._usb_upgrade_pending: bool = False
+        self._profiles_dirty_since: float = 0.0
         self._drift_history: deque = deque(maxlen=100)
         self._last_spark_ts: float = 0.0
 
@@ -901,20 +936,38 @@ class ControllerSession:
             a.settled_offset = 0.0
         self._configure_stick_pairs()
 
+    def _release_tool_mouse(self) -> None:
+        if getattr(self, "_mouse_l_down", False):
+            self._mouse_l_down = False
+            self.win_input.set_left(False)
+        if getattr(self, "_mouse_r_down", False):
+            self._mouse_r_down = False
+            self.win_input.set_right(False)
+
     def reset_stats(self) -> None:
         if self.ds4_emu.active:
             self.ds4_emu.stop(sess=self)
+        # _init_state() wipes flags without releasing anything -> stuck vibration / mouse button.
+        self.stop_rumble_safe()
+        self._generic_last_rumble = (0, 0)
+        self._release_tool_mouse()
         self._init_state(self.joy, self.joy_index, reopen_hid=False)
 
     # ---------------- TOUCHPAD & TRIGGER HAPTICS ----------------
 
     def on_touchpad_event(self, kind: str, finger: int, x: float, y: float, now: float) -> None:
+        last_xy = self.touchpad.active_fingers.get(finger)
         valid = self.touchpad.on_touch(kind, finger, x, y)
         if valid and kind == "motion":
             self.polling.record(now)
 
-        if valid and self.ds4_emu.active:
-            self.ds4_emu.handle_touch_gesture(kind, x, y, self.active_ds4_profile)
+        if self.ds4_emu.active and finger == 0:
+            if valid:
+                self.ds4_emu.handle_touch_gesture(kind, x, y, self.active_ds4_profile)
+            elif kind == "up" and last_xy is not None:
+                # 'up' is never "valid" and HID lift events carry (0, 0): use the last real position
+                # so Swipe Shortcuts can actually complete.
+                self.ds4_emu.handle_touch_gesture("up", last_xy[0], last_xy[1], self.active_ds4_profile)
 
         ds4_mouse = self.ds4_emu.active and self.active_ds4_profile.touchpad_mode == "Mouse + Scroll"
         mouse_on = (self.touch_mouse_enabled or ds4_mouse) and not self.auto_active
@@ -971,22 +1024,42 @@ class ControllerSession:
     def poll_hardware(self, now: float) -> None:
         t = self.ds_comp.telemetry
 
-        # Task 1: Live USB / Bluetooth Transport Watchdog & Automatic USB Hot-Upgrade
+        # 1) Direct DualSense HID polling FIRST (6-Axis IMU, Touchpad & Battery).
+        #    The watchdog below must judge staleness only AFTER trying to read; otherwise any
+        #    host-side stall (export, driver install, UAC prompt) looked like a dead controller
+        #    and forced a needless HID close / re-open.
+        got_hid_packet = False
+        if t.connected:
+            if self.ds_comp.poll_input(now):
+                got_hid_packet = True
+                self.polling.record(now)
+                self.motion.update(t.gyro_rad_s, t.accel_m_s2, self.calibrating)
+                cur_slots = set(t.touch_fingers.keys())
+                for sl, (fx, fy) in t.touch_fingers.items():
+                    kind = "down" if sl not in self._prev_hid_fingers else "motion"
+                    self.on_touchpad_event(kind, sl, fx, fy, now)
+                for sl in (self._prev_hid_fingers - cur_slots):
+                    self.on_touchpad_event("up", sl, 0.0, 0.0, now)
+                self._prev_hid_fingers = cur_slots
+
+        # 2) Live USB / Bluetooth Transport Watchdog & USB Hot-Upgrade.
+        #    The slow USB enumeration now runs on the housekeeping thread, which only raises
+        #    _usb_upgrade_pending; the actual switch happens here.
         if self.family == "PS5":
-            if t.connected and (now - t.last_packet_ts) > 0.75 and (now - self._last_hid_probe_ts) > 0.85:
+            if t.connected and not got_hid_packet and (now - t.last_packet_ts) > 0.75 and (now - self._last_hid_probe_ts) > 0.85:
                 self._last_hid_probe_ts = now
                 self.ds_comp.open(target_serial=self.serial)
                 self._sync_dualsense_metadata()
-            elif (not t.connected or t.is_bluetooth) and (now - self._last_usb_upgrade_check) >= 2.0:
+            elif t.connected and self._usb_upgrade_pending:
+                self._usb_upgrade_pending = False
+                self._last_hid_probe_ts = now
+                if self.ds_comp.open(target_serial=self.serial):
+                    self._sync_dualsense_metadata()
+            elif not t.connected and (now - self._last_usb_upgrade_check) >= 2.0:
                 self._last_usb_upgrade_check = now
-                if not t.connected:
-                    self._last_hid_probe_ts = now
-                    if self.ds_comp.open(target_serial=self.serial):
-                        self._sync_dualsense_metadata()
-                elif t.is_bluetooth and self.ds_comp.has_active_usb_candidate(self.serial):
-                    self._last_hid_probe_ts = now
-                    if self.ds_comp.open(target_serial=self.serial):
-                        self._sync_dualsense_metadata()
+                self._last_hid_probe_ts = now
+                if self.ds_comp.open(target_serial=self.serial):
+                    self._sync_dualsense_metadata()
 
         # Delayed SDL2 sensor retry for non-Direct-HID controllers
         if not t.connected and not self.motion.gyro_supported and self._sensor_retries_done < 2:
@@ -999,19 +1072,8 @@ class ControllerSession:
                 if self.motion.gyro_supported or self.motion.accel_supported:
                     self.motion.source = "SDL2 Sensor API"
 
-        # 1) Direct DualSense HID polling (6-Axis IMU, Touchpad & Battery)
-        if t.connected:
-            if self.ds_comp.poll_input(now):
-                self.polling.record(now)
-                self.motion.update(t.gyro_rad_s, t.accel_m_s2, self.calibrating)
-                cur_slots = set(t.touch_fingers.keys())
-                for sl, (fx, fy) in t.touch_fingers.items():
-                    kind = "down" if sl not in self._prev_hid_fingers else "motion"
-                    self.on_touchpad_event(kind, sl, fx, fy, now)
-                for sl in (self._prev_hid_fingers - cur_slots):
-                    self.on_touchpad_event("up", sl, 0.0, 0.0, now)
-                self._prev_hid_fingers = cur_slots
-        elif self.motion.gyro_supported or self.motion.accel_supported:
+        # SDL2 sensor path (non-Direct-HID controllers)
+        if not t.connected and (self.motion.gyro_supported or self.motion.accel_supported):
             g = self.sdl.read_sensor(self.sdl_ptr, SDL_SENSOR_GYRO) if self.motion.gyro_supported else None
             ac = self.sdl.read_sensor(self.sdl_ptr, SDL_SENSOR_ACCEL) if self.motion.accel_supported else None
             self.motion.update(g, ac, self.calibrating)
@@ -1128,9 +1190,16 @@ class ControllerSession:
                 if b.label == "TouchClk" and is_down != self._mouse_l_down:
                     self._mouse_l_down = is_down
                     self.win_input.set_left(is_down)
-                elif b.label == "R1" and is_down != self._mouse_r_down:
-                    self._mouse_r_down = is_down
-                    self.win_input.set_right(is_down)
+                elif b.label == "R1":
+                    # R1-as-right-click belongs ONLY to the standalone Touchpad-to-Mouse tool.
+                    # While Virtual Mapping runs, R1 is a game button and must not right-click.
+                    want_r = is_down and self.touch_mouse_enabled and not self.ds4_emu.active
+                    if want_r != self._mouse_r_down:
+                        self._mouse_r_down = want_r
+                        self.win_input.set_right(want_r)
+
+        if not mouse_on:
+            self._release_tool_mouse()
 
         for h in self.hats:
             hx, hy = self.joy.get_hat(h.index)
@@ -1178,6 +1247,9 @@ class ControllerSession:
     def start_auto_test(self, guided_full: bool = False) -> None:
         if self.ds4_emu.active:
             self.ds4_emu.stop(sess=self)
+        self.stop_rumble_safe()
+        self._generic_last_rumble = (0, 0)
+        self._release_tool_mouse()
         self._init_state(self.joy, self.joy_index, reopen_hid=False)
         self.auto_active = True
         self.auto_completed = False
@@ -1855,6 +1927,11 @@ class ControllerManager:
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._hk_thread: threading.Thread | None = None
+        self._qc_cache: list[dict] = []
+        self._qc_cache_key: str = ""
+        self._qc_cache_stamp: str = ""
+        self._qc_cache_ts: float = 0.0
         self._conflicts_cache: list[str] = []
         self._vigem_cache: dict = check_vigembus_status()
         self._last_conflict_scan: float = 0.0
@@ -1867,11 +1944,15 @@ class ControllerManager:
         self._stop_evt.clear()
         self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
+        self._hk_thread = threading.Thread(target=self._housekeeping_loop, daemon=True)
+        self._hk_thread.start()
 
     def shutdown(self) -> None:
         self._stop_evt.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.0)
+        if self._hk_thread and self._hk_thread.is_alive():
+            self._hk_thread.join(timeout=1.0)
         self.mic.stop()
         self.win_input.release_all()
         with self._lock:
@@ -1901,6 +1982,14 @@ class ControllerManager:
                 if disconnected_iid in self.sessions_by_iid:
                     s_disc = self.sessions_by_iid[disconnected_iid]
                     s_disc.disconnect_events += 1
+                    if s_disc.ds4_emu.active:
+                        # Never leave a ghost virtual pad (and a cloaked physical pad) behind.
+                        try:
+                            s_disc.ds4_emu.stop(sess=s_disc)
+                        except Exception:
+                            log_runtime_error("ds4_emu.stop on disconnect")
+                        s_disc.ds4_status_msg = "Stopped: controller disconnected"
+                    s_disc._release_tool_mouse()
                     s_disc.ds_comp.close()
 
             raw_joys = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
@@ -1916,10 +2005,10 @@ class ControllerManager:
                     continue
                 if any_emu_starting and iid not in self.sessions_by_iid and len(self.sessions_by_key) > 0:
                     nm_low = j.get_name().lower()
-                    guid_low = j.get_guid().lower()
-                    if "xbox 360" in nm_low or guid_low.startswith("030000005e0400008e02") or (
-                        "wireless controller" in nm_low and guid_low.startswith("030000004c050000c405")
-                    ):
+                    # SDL 2.26+ GUIDs embed a name CRC in bytes 2-3, so "03000000..." prefix
+                    # matching never matched. Compare the VID/PID fields instead.
+                    v_vid, v_pid = parse_vid_pid_from_guid(j.get_guid())
+                    if "xbox 360" in nm_low or (v_vid, v_pid) in ((0x045E, 0x028E), (0x054C, 0x05C4)):
                         self.ignored_virtual_iids.add(iid)
                         continue
                 physical_joys.append((raw_idx, j))
@@ -1968,6 +2057,40 @@ class ControllerManager:
 
             self.active_idx = min(self.active_idx, max(0, len(self.joysticks) - 1))
 
+    def _housekeeping_loop(self) -> None:
+        """Slow / blocking work that must never run inside the 1000 Hz polling lock."""
+        while not self._stop_evt.wait(0.25):
+            now = time.perf_counter()
+            try:
+                if now - self._last_conflict_scan >= 4.0:
+                    self._last_conflict_scan = now
+                    self._conflicts_cache = scan_conflicting_processes()
+                    self._vigem_cache = check_vigembus_status()
+            except Exception:
+                log_runtime_error("housekeeping: conflict / ViGEmBus scan")
+
+            with self._lock:
+                sessions = list(self.sessions_by_iid.values())
+            for s in sessions:
+                try:
+                    tel = s.ds_comp.telemetry
+                    if (
+                        s.family == "PS5" and tel.connected and tel.is_bluetooth
+                        and not s._usb_upgrade_pending and (now - s._last_usb_scan_ts) >= 2.0
+                    ):
+                        s._last_usb_scan_ts = now
+                        if s.ds_comp.has_active_usb_candidate(s.serial):
+                            s._usb_upgrade_pending = True
+                except Exception:
+                    log_runtime_error("housekeeping: USB upgrade probe")
+                try:
+                    if s._profiles_dirty_since > 0.0 and (now - s._profiles_dirty_since) >= 0.8:
+                        with self._lock:
+                            s._profiles_dirty_since = 0.0
+                            save_profiles_to_disk(s.ds4_profiles, s._profiles_path)
+                except Exception:
+                    log_runtime_error("housekeeping: profile autosave")
+
     def _match_event_session(self, ev, fallback: ControllerSession | None) -> ControllerSession | None:
         iid = getattr(ev, "instance_id", getattr(ev, "which", None))
         if iid is not None and iid in self.sessions_by_iid:
@@ -1980,11 +2103,8 @@ class ControllerManager:
     def poll_once(self) -> None:
         now = time.perf_counter()
         with self._lock:
-            if now - self._last_conflict_scan >= 4.0:
-                self._conflicts_cache = scan_conflicting_processes()
-                self._vigem_cache = check_vigembus_status()
-                self._last_conflict_scan = now
-
+            # Process scan + 'sc query' moved to _housekeeping_loop: they spawned a subprocess
+            # inside this 1000 Hz loop every 4 s and caused polling / virtual-pad hitches.
             sess = self.active_session
             for event in pygame.event.get():
                 if event.type == pygame.JOYDEVICEADDED:
@@ -2010,15 +2130,34 @@ class ControllerManager:
                         )
 
             for active_s in list(self.sessions_by_iid.values()):
-                active_s.poll_hardware(now)
+                try:
+                    active_s.poll_hardware(now)
+                except Exception:
+                    log_runtime_error(f"poll_hardware [{active_s.name}]")
 
     def _poll_loop(self) -> None:
         while not self._stop_evt.is_set():
             try:
                 self.poll_once()
             except Exception:
-                pass
+                log_runtime_error("poll_once")
             time.sleep(0.001)
+
+    def _cached_qc_history(self, sess: ControllerSession | None, now: float) -> list[dict]:
+        """qc_history.json used to be re-read and parsed on EVERY 16 ms UI frame while holding the poll lock."""
+        if sess is None:
+            return []
+        key = sess.device_qc_key()
+        stamp = sess.last_report_path
+        if key != self._qc_cache_key or stamp != self._qc_cache_stamp or (now - self._qc_cache_ts) > 5.0:
+            try:
+                self._qc_cache = load_qc_history_for_device(self.settings.resolve_reports_dir(), key)[-15:]
+            except Exception:
+                self._qc_cache = []
+            self._qc_cache_key = key
+            self._qc_cache_stamp = stamp
+            self._qc_cache_ts = now
+        return self._qc_cache
 
     def get_ui_snapshot(self) -> dict:
         now = time.perf_counter()
@@ -2052,9 +2191,7 @@ class ControllerManager:
                     "sdl2_path": self.sdl.loaded_path,
                     "conflicts": self._conflicts_cache,
                 },
-                "qc_history": load_qc_history_for_device(
-                    self.settings.resolve_reports_dir(), sess.device_qc_key()
-                )[-15:] if sess else [],
+                "qc_history": self._cached_qc_history(sess, now),
                 "settings": asdict(self.settings),
                 "constants": {
                     "ds5_triggers": DS5_TRIGGER_ORDER,
