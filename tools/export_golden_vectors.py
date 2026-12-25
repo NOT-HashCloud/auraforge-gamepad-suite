@@ -54,7 +54,9 @@ def build_common_47_v3(r_motor: int, l_motor: int, rgb: tuple[int, int, int], fw
 def build_usb_0x02_packet_v3(r_motor: int, l_motor: int, rgb: tuple[int, int, int], fw_ge_0224: bool) -> list[int]:
     pkt = bytearray(64)
     pkt[0] = 0x02
-    pkt = build_common_47_v3(r_motor, l_motor, rgb, fw_ge_0224)
+    common = build_common_47_v3(r_motor, l_motor, rgb, fw_ge_0224)
+    for i, b in enumerate(common):
+        pkt[1 + i] = b
     return list(pkt)
 
 
@@ -63,23 +65,22 @@ def build_bt_0x31_packet_v3(seq: int, r_motor: int, l_motor: int, rgb: tuple[int
     pkt[0] = 0x31
     pkt[1] = (seq & 0x0F) << 4
     pkt[2] = 0x10
-    pkt = build_common_47_v3(r_motor, l_motor, rgb, fw_ge_0224)
-    crc = binascii.crc32(b"\xA2" + bytes(pkt[:74])) & 0xFFFFFFFF
-    pkt = struct.pack("<I", crc)
+    common = build_common_47_v3(r_motor, l_motor, rgb, fw_ge_0224)
+    for i, b in enumerate(common):
+        pkt[3 + i] = b
+    prefix_74 = bytes(pkt[slice(0, 74)])
+    crc = binascii.crc32(b"\xA2" + prefix_74) & 0xFFFFFFFF
+    struct.pack_into("<I", pkt, 74, crc)
     return list(pkt)
 
 
 def build_imu_0x05_fixture() -> dict:
     buf = bytearray(41)
     buf[0] = 0x05
-    # biases: gx=-10, gy=5, gz=-2
-    struct.pack_from("<hhh", buf, 1, -10, 5, -2)
-    # gyro plus/minus pairs: +-8847
-    struct.pack_from("<hhhhhh", buf, 7, 8847, -8847, 8840, -8850, 8855, -8845)
-    # speed plus/minus: 540 deg/s each -> speed_2x = 1080
-    struct.pack_from("<hh", buf, 19, 540, 540)
-    # accel plus/minus pairs around +-8192
-    struct.pack_from("<hhhhhh", buf, 23, 8200, -8184, 8190, -8194, 8210, -8174)
+    struct.pack_into("<hhh", buf, 1, -10, 5, -2)
+    struct.pack_into("<hhhhhh", buf, 7, 8847, -8847, 8840, -8850, 8855, -8845)
+    struct.pack_into("<hh", buf, 19, 540, 540)
+    struct.pack_into("<hhhhhh", buf, 23, 8200, -8184, 8190, -8194, 8210, -8174)
 
     raw_gyro = [1500, -800, 300]
     raw_accel = [12, 8190, -40]
@@ -107,6 +108,8 @@ def build_imu_0x05_fixture() -> dict:
 def main() -> None:
     usb_pkt = build_usb_0x02_packet_v3(r_motor=128, l_motor=200, rgb=(37, 99, 235), fw_ge_0224=True)
     bt_pkt = build_bt_0x31_packet_v3(seq=3, r_motor=128, l_motor=200, rgb=(37, 99, 235), fw_ge_0224=True)
+    assert len(usb_pkt) == 64, f"Expected 64B USB packet, got {len(usb_pkt)}"
+    assert len(bt_pkt) == 78, f"Expected 78B BT packet, got {len(bt_pkt)}"
     crc_le = struct.unpack_from("<I", bytes(bt_pkt), 74)[0]
 
     curves = {}
@@ -161,9 +164,11 @@ def main() -> None:
         ],
     }
 
-    out_file = ROOT / "rust" / "tests" / "fixtures" / "golden_vectors.json"
+    out_dir = ROOT / "rust" / "tests" / "fixtures"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / "golden_vectors.json"
     out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"[OK] Exported golden test vectors -> {out_file}")
+    print(f"[OK] Exported golden test vectors ({out_file.stat().st_size} bytes) -> {out_file}")
 
 
 if __name__ == "__main__":
