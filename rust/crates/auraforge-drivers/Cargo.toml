@@ -4,3 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+
+[dependencies]
+auraforge-protocol = { path = "../auraforge-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hidapi = { workspace = true }
+windows-sys = { workspace = true }

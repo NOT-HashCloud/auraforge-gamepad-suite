@@ -1,4 +1,215 @@
+//! `auraforge-cli` — Headless Kernel Driver Inspector & Virtual Pad Test Harness.
+//! Works with OR without a physical DualSense connected:
+//!   cargo run -p auraforge-cli -- --status
+//!   cargo run -p auraforge-cli -- --emulate x360 --seconds 3
+//!   cargo run -p auraforge-cli -- --emulate ds4 --seconds 3
+
+use std::f64::consts::TAU;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use auraforge_drivers::probe_driver_health;
+use auraforge_drivers::vigem_ioctl::{
+    ds4_buttons, xusb_buttons, Ds4ExReport, GameFeedbackEvent, VigemBusConnection, VigemError,
+    VigemTargetKind, XusbReport,
+};
+use auraforge_protocol::math::{shape_radial_stick, StickCurve, StickShapingParams};
+
 fn main() {
-    let _ = (auraforge_protocol::CRATE_READY, auraforge_engine::CRATE_READY);
-    println!("auraforge-cli v3.0 scaffold ready");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut emulate_mode: Option<VigemTargetKind> = None;
+    let mut seconds: u64 = 4;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--emulate" => {
+                let target = args.get(i + 1).map(|s| s.as_str()).unwrap_or("x360");
+                emulate_mode = Some(if target.eq_ignore_ascii_case("ds4") {
+                    VigemTargetKind::DualShock4Wired
+                } else {
+                    VigemTargetKind::Xbox360Wired
+                });
+                i += 2;
+            }
+            "--seconds" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    seconds = val.clamp(1, 300);
+                }
+                i += 2;
+            }
+            "--status" => {
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    print_driver_status();
+
+    if let Some(kind) = emulate_mode {
+        run_virtual_pad_demo(kind, seconds);
+    }
+}
+
+fn print_driver_status() {
+    let rep = probe_driver_health();
+    println!("=== AURAForge v3.0 Kernel & HID Driver Health ===");
+    println!(
+        "  ViGEmBus Kernel Driver : {}",
+        if rep.vigembus_ready {
+            format!(
+                "ACTIVE ({})",
+                rep.vigembus_device_path.as_deref().unwrap_or("Interface Ready")
+            )
+        } else {
+            "NOT DETECTED (Run drivers\\ViGEmBus_Setup.exe to install)".to_string()
+        }
+    );
+    println!(
+        "  HidHide Kernel Filter  : {} [{}]",
+        if rep.hidhide_installed { "INSTALLED" } else { "NOT INSTALLED" },
+        rep.hidhide_status
+    );
+    println!(
+        "  Sony Gamepad Endpoints : {} USB | {} Bluetooth",
+        rep.usb_endpoints_seen, rep.bt_endpoints_seen
+    );
+    for (idx, c) in rep.candidates.iter().enumerate() {
+        println!(
+            "    [{}] {} (PID 0x{:04X}, {}) Serial={}",
+            idx + 1,
+            c.product_string,
+            c.pid,
+            if c.is_bluetooth { "BT" } else { "USB" },
+            if c.serial_normalized.is_empty() {
+                "Hidden"
+            } else {
+                &c.serial_normalized
+            }
+        );
+    }
+}
+
+fn run_virtual_pad_demo(kind: VigemTargetKind, seconds: u64) {
+    let label = match kind {
+        VigemTargetKind::Xbox360Wired => "Virtual Xbox 360 (XUSB)",
+        VigemTargetKind::DualShock4Wired => "Virtual DualShock 4 (DS4_REPORT_EX)",
+    };
+    println!("\n=== Spawning {label} for {seconds}s (Zero-DLL Direct IOCTL) ===");
+
+    let bus = match VigemBusConnection::connect() {
+        Ok(b) => b,
+        Err(VigemError::BusNotInstalled) => {
+            println!(
+                "  [SKIP] ViGEmBus.sys is not installed/running on this PC yet.\n  \
+                 Install drivers\\ViGEmBus_Setup.exe to test live virtual pad spawning in joy.cpl."
+            );
+            return;
+        }
+        Err(e) => {
+            eprintln!("  [ERROR] ViGEmBus connect failed: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let rumble_count = Arc::new(AtomicUsize::new(0));
+    let rc_clone = Arc::clone(&rumble_count);
+
+    // FIX #4: Explicit GameFeedbackEvent closure parameter type inside Option::Some for rustc E0282.
+    let mut target = match bus.plugin_target(
+        kind,
+        Some(move |ev: GameFeedbackEvent| {
+            rc_clone.fetch_add(1, Ordering::Relaxed);
+            println!(
+                "  [RUMBLE CALLBACK] Large={} Small={} LED={}",
+                ev.large_motor, ev.small_motor, ev.led_number
+            );
+        }),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("  [ERROR] Failed to plug in {label}: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "  [OK] Plugged in {label} (Serial #{})! Sweeping 360 deg stick + triggers (check joy.cpl)...",
+        target.serial_no
+    );
+
+    let shaping = StickShapingParams {
+        deadzone: 0.05,
+        anti_deadzone: 0.02,
+        max_zone: 0.98,
+        sensitivity: 1.0,
+        curve: StickCurve::Enhanced,
+    };
+
+    let start = Instant::now();
+    let total = Duration::from_secs(seconds);
+    let mut frame: u8 = 0;
+
+    while start.elapsed() < total {
+        let t = start.elapsed().as_secs_f64();
+        let angle = (t * 0.85 * TAU) % TAU;
+        let (sx, sy) = shape_radial_stick(angle.cos() * 0.9, angle.sin() * 0.9, &shaping);
+        let trig = ((t * 2.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+
+        let res = match kind {
+            VigemTargetKind::Xbox360Wired => {
+                let rep = XusbReport::from_normalized(
+                    if frame % 60 < 8 { xusb_buttons::A } else { 0 },
+                    trig,
+                    1.0 - trig,
+                    sx,
+                    sy,
+                    -sx * 0.5,
+                    -sy * 0.5,
+                );
+                target.submit_x360(&rep)
+            }
+            VigemTargetKind::DualShock4Wired => {
+                let touch_x = ((trig * 1919.0).round() as u16).min(1919);
+                let rep = Ds4ExReport::build(
+                    sx,
+                    sy,
+                    -sx * 0.5,
+                    -sy * 0.5,
+                    trig,
+                    1.0 - trig,
+                    if frame % 60 < 8 { ds4_buttons::CROSS } else { 0 },
+                    ds4_buttons::DPAD_NONE,
+                    0,
+                    frame & 0x3F,
+                    frame as u16 * 750,
+                    [0, 0, 0],
+                    [0, 8192, 0],
+                    Some((1, touch_x, 470)),
+                    None,
+                    frame,
+                );
+                target.submit_ds4_ex(&rep)
+            }
+        };
+
+        if let Err(e) = res {
+            eprintln!("  [ERROR] Report submit failed: {e}");
+            break;
+        }
+
+        frame = frame.wrapping_add(1);
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    target.unplug();
+    println!(
+        "  [OK] Cleanly unplugged {label} (Rumble callbacks received: {}). Zero ghost pads left.",
+        rumble_count.load(Ordering::Relaxed)
+    );
 }

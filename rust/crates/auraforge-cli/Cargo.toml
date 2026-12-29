@@ -7,4 +7,4 @@ authors.workspace = true
 
 [dependencies]
 auraforge-protocol = { path = "../auraforge-protocol" }
-auraforge-engine = { path = "../auraforge-engine" }
+auraforge-drivers = { path = "../auraforge-drivers" }
