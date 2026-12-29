@@ -10,3 +10,5 @@ lint_report.txt
 auraforge_source_bundle*.txt
 rust/target/
 rust_bundle.txt
+
+auraforge_vault_update.json
