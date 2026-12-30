@@ -1,4 +1,14 @@
+//! `auraforge-app` — Native Rust v3.0 Desktop Entry Point (`winit 0.30` + `egui_glow` + `tray-icon`).
+//! Supports normal GUI launch and `--tray` (starts directly in 0-VRAM Window-Destroy Tray Mode).
+
+mod gui;
+mod theme;
+mod tray_shell;
+
 fn main() {
-    let _ = (auraforge_protocol::CRATE_READY, auraforge_engine::CRATE_READY);
-    println!("auraforge-app v3.0 scaffold ready");
+    let start_tray = std::env::args().any(|a| a == "--tray" || a == "--minimized");
+    if let Err(e) = tray_shell::run_tray_app(start_tray) {
+        eprintln!("[ERROR] AURAForge GUI failed: {e}");
+        std::process::exit(1);
+    }
 }
