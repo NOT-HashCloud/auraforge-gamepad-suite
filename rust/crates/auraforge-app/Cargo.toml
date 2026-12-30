@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+# FIX #17: Enable `default_fonts` on egui 0.38.1 (required when bypassing eframe for 0-VRAM tray mode).
 [dependencies]
 auraforge-protocol = { path = "../auraforge-protocol" }
 auraforge-drivers = { path = "../auraforge-drivers" }
@@ -13,7 +14,7 @@ auraforge-engine = { path = "../auraforge-engine" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 winit = "0.30"
-egui = "0.38.1"
+egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-winit = "0.38.1"
 egui_glow = "0.38.1"
 glow = "0.17"

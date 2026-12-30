@@ -290,7 +290,7 @@ fn render_controller_tab(
         .min(snap.profiles.len().saturating_sub(1));
 
     hairline_frame(pal).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if let Some(s) = slot {
                 ui.heading(&s.display_name);
                 ui.monospace(format!(
@@ -339,7 +339,6 @@ fn render_controller_tab(
 
     ui.add_space(10.0);
 
-    // Live Vector Instruments (Dual 360° Polar Radars, 10× Center Lens, IMU/Touchpad, Oscilloscopes)
     if let Some(s) = slot {
         let ls_dz = snap
             .profiles
@@ -401,7 +400,6 @@ fn render_controller_tab(
         ui.add_space(10.0);
     }
 
-    // Profile Selector, Stick Shaping Curves, Pro Gyro & Per-Game .exe Auto-Switch
     hairline_frame(pal).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("Profile:");
@@ -470,69 +468,74 @@ fn render_controller_tab(
                 }
             });
 
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("LEFT STICK SHAPING").small().color(pal.text_secondary));
-                    if ui
-                        .add(egui::Slider::new(&mut prof.left_stick.deadzone, 0.0..=0.40).text("LS DZ"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut prof.left_stick.anti_deadzone, 0.0..=0.35)
-                                .text("LS Anti-DZ"),
-                        )
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    ui.horizontal(|ui| {
-                        for c in StickCurve::ALL {
-                            if ui
-                                .selectable_label(prof.left_stick.curve == c, c.as_str())
-                                .clicked()
-                            {
-                                prof.left_stick.curve = c;
-                                dirty = true;
-                            }
+            // FIX #17: Balanced 2-column stick shaping so both LS and RS transfer curves fit cleanly in 1240px.
+            ui.add_space(8.0);
+            ui.columns(2, |cols| {
+                cols[0].label(RichText::new("LEFT STICK SHAPING").small().color(pal.text_secondary));
+                cols[0].horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        if ui
+                            .add(egui::Slider::new(&mut prof.left_stick.deadzone, 0.0..=0.40).text("LS DZ"))
+                            .changed()
+                        {
+                            dirty = true;
                         }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut prof.left_stick.anti_deadzone, 0.0..=0.35)
+                                    .text("LS Anti-DZ"),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for c in StickCurve::ALL {
+                                if ui
+                                    .selectable_label(prof.left_stick.curve == c, c.as_str())
+                                    .clicked()
+                                {
+                                    prof.left_stick.curve = c;
+                                    dirty = true;
+                                }
+                            }
+                        });
                     });
+                    draw_stick_transfer_curve(ui, pal, "LS", &prof.left_stick);
                 });
-                draw_stick_transfer_curve(ui, pal, "LS", &prof.left_stick);
 
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("RIGHT STICK SHAPING").small().color(pal.text_secondary));
-                    if ui
-                        .add(egui::Slider::new(&mut prof.right_stick.deadzone, 0.0..=0.40).text("RS DZ"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut prof.right_stick.anti_deadzone, 0.0..=0.35)
-                                .text("RS Anti-DZ"),
-                        )
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    ui.horizontal(|ui| {
-                        for c in StickCurve::ALL {
-                            if ui
-                                .selectable_label(prof.right_stick.curve == c, c.as_str())
-                                .clicked()
-                            {
-                                prof.right_stick.curve = c;
-                                dirty = true;
-                            }
+                cols[1].label(RichText::new("RIGHT STICK SHAPING").small().color(pal.text_secondary));
+                cols[1].horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        if ui
+                            .add(egui::Slider::new(&mut prof.right_stick.deadzone, 0.0..=0.40).text("RS DZ"))
+                            .changed()
+                        {
+                            dirty = true;
                         }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut prof.right_stick.anti_deadzone, 0.0..=0.35)
+                                    .text("RS Anti-DZ"),
+                            )
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for c in StickCurve::ALL {
+                                if ui
+                                    .selectable_label(prof.right_stick.curve == c, c.as_str())
+                                    .clicked()
+                                {
+                                    prof.right_stick.curve = c;
+                                    dirty = true;
+                                }
+                            }
+                        });
                     });
+                    draw_stick_transfer_curve(ui, pal, "RS", &prof.right_stick);
                 });
-                draw_stick_transfer_curve(ui, pal, "RS", &prof.right_stick);
             });
 
             ui.add_space(6.0);
@@ -590,7 +593,12 @@ fn render_controller_tab(
                 ui.text_edit_singleline(&mut state.linked_exe_draft);
                 if ui.button("Link .exe").clicked() {
                     let clean = state.linked_exe_draft.trim().to_string();
-                    if !clean.is_empty() && !prof.linked_executables.iter().any(|e| e.eq_ignore_ascii_case(&clean)) {
+                    if !clean.is_empty()
+                        && !prof
+                            .linked_executables
+                            .iter()
+                            .any(|e| e.eq_ignore_ascii_case(&clean))
+                    {
                         prof.linked_executables.push(clean);
                         state.linked_exe_draft.clear();
                         dirty = true;
@@ -822,8 +830,10 @@ fn render_calibration_tab(
             }
         } else {
             ui.label(
-                RichText::new("Connect a DualSense or DualShock 4 over wired USB to run hardware calibration.")
-                    .color(pal.text_secondary),
+                RichText::new(
+                    "Connect a DualSense or DualShock 4 over wired USB to run hardware calibration.",
+                )
+                .color(pal.text_secondary),
             );
         }
     });
@@ -1145,8 +1155,10 @@ fn render_devices_tab(
         ui.heading("My Controllers (Offline Registry)");
         if snap.known_controllers.is_empty() {
             ui.label(
-                RichText::new("No controllers remembered yet. Connect any Sony pad once to register its MAC & nickname.")
-                    .color(pal.text_secondary),
+                RichText::new(
+                    "No controllers remembered yet. Connect any Sony pad once to register its MAC & nickname.",
+                )
+                .color(pal.text_secondary),
             );
         }
         for rec in &snap.known_controllers {

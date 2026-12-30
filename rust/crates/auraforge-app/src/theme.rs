@@ -1,13 +1,61 @@
 //! Unslop Monochrome Tool Theme Engine (`auraforge-app::theme`):
+//! - Loads native Windows 11 Segoe UI + Cascadia Mono / Consolas fonts on top of `egui`'s
+//!   `default_fonts` fallback so every glyph renders razor-sharp on 100%-200% DPI displays.
 //! - Enforces `.unslop-anything/chart.md` invariants: flat hairline dividers, zero nested cards,
 //!   tabular monospace telemetry, honest `Untested` neutral states, and `>= 4.5:1` contrast.
 //! - Lets users pick 1 of 4 Surface Presets + 1 Functional Accent Color (persisted in `%APPDATA%\AURAForge\ui_theme.json`).
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontId, Frame, Margin, Stroke, TextStyle, Theme, Visuals};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Stroke,
+    TextStyle, Theme, Visuals,
+};
 use serde::{Deserialize, Serialize};
+
+/// Installs native Windows 11 UI & Monospace fonts with `egui`'s embedded `default_fonts` as fallback.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    // FIX #17: Prefer native Windows Segoe UI for crisp proportional labels & Cascadia/Consolas for numbers.
+    for ui_path in [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ] {
+        if let Ok(bytes) = fs::read(ui_path) {
+            fonts
+                .font_data
+                .insert("win_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "win_ui".to_owned());
+            break;
+        }
+    }
+
+    for mono_path in [
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ] {
+        if let Ok(bytes) = fs::read(mono_path) {
+            fonts
+                .font_data
+                .insert("win_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "win_mono".to_owned());
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SurfacePreset {
