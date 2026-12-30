@@ -163,6 +163,7 @@ name = "auraforge-app"
 version = "3.0.0-alpha.1"
 dependencies = [
  "auraforge-audio",
+ "auraforge-drivers",
  "auraforge-engine",
  "auraforge-protocol",
  "egui",

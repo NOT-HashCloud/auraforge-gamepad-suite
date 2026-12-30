@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
-# FIX #10: Align glow = "0.17" with egui_glow 0.38.1 and keep only actively imported crates for 0 warnings.
 [dependencies]
 auraforge-protocol = { path = "../auraforge-protocol" }
+auraforge-drivers = { path = "../auraforge-drivers" }
 auraforge-audio = { path = "../auraforge-audio" }
 auraforge-engine = { path = "../auraforge-engine" }
 serde = { version = "1.0", features = ["derive"] }

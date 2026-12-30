@@ -22,9 +22,8 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-use crate::gauges;
 use crate::gui::{render_workspace_ui, AppUiState};
-use crate::theme::{apply_unslop_style, UiThemeConfig};
+use crate::theme::{apply_unslop_style, build_palette, UiThemeConfig};
 
 #[derive(Debug, Clone, Copy)]
 enum TrayAction {
@@ -168,16 +167,21 @@ impl GuiWindowHost {
         let dims = [size.width.max(1), size.height.max(1)];
         let ppp = self.window.scale_factor() as f32;
 
-        self.painter.clear(dims, [0.04, 0.04, 0.045, 1.0]);
+        // FIX #16: Match GL clear color to active surface preset (fixes light-theme resize flicker).
+        let canvas = build_palette(theme_cfg).canvas;
+        let clear_rgba = [
+            (canvas.r() as f32) / 255.0,
+            (canvas.g() as f32) / 255.0,
+            (canvas.b() as f32) / 255.0,
+            1.0,
+        ];
+        self.painter.clear(dims, clear_rgba);
         self.painter
             .paint_and_update_textures(dims, ppp, &clipped, &mut full_output.textures_delta);
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
-        let _ = gauges::draw_drift_oscilloscope as fn(&mut egui::Ui, Palette, &auraforge_engine::SlotSnapshot);
         close_to_tray_clicked
     }
 }
-
-use crate::theme::Palette;
 
 impl Drop for GuiWindowHost {
     fn drop(&mut self) {
