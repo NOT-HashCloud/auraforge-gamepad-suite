@@ -30,8 +30,9 @@ const FILE_SHARE_RW: u32 = 0x0000_0001 | 0x0000_0002;
 const OPEN_EXISTING_DISP: u32 = 3;
 const FILE_FLAG_OVERLAPPED_IO: u32 = 0x4000_0000;
 
-const ERROR_IO_PENDING_CODE: u32 = 997;
+const ERROR_NO_MORE_ITEMS_CODE: u32 = 259;
 const ERROR_OPERATION_ABORTED_CODE: u32 = 995;
+const ERROR_IO_PENDING_CODE: u32 = 997;
 
 const VIGEM_COMMON_VERSION: u32 = 0x0001;
 
@@ -281,7 +282,6 @@ impl Default for Ds4ExReport {
         b[4] = ds4_buttons::DPAD_NONE as u8;
         b[11] = 0xFF; // battery level
         b[29] = 0x1B; // cable connected + full
-        // Mark current & 2 previous touch slots lifted (bit 7 = 1 -> 0x80)
         for &off in &[34usize, 38, 43, 47, 52, 56] {
             b[off] = 0x80;
         }
@@ -340,14 +340,14 @@ impl Ds4ExReport {
         r.bytes[22..24].copy_from_slice(&accel_raw[2].to_le_bytes());
 
         if finger1.is_some() || finger2.is_some() {
-            r.bytes[32] = 0x01; // 1 touch packet present
+            r.bytes[32] = 0x01;
             r.bytes[33] = touch_packet_counter;
         }
 
         if let Some((track_id, x, y)) = finger1 {
             let xc = x.min(1919);
             let yc = y.min(941);
-            r.bytes[34] = track_id & 0x7F; // bit 7 == 0 -> active
+            r.bytes[34] = track_id & 0x7F;
             r.bytes[35] = (xc & 0xFF) as u8;
             r.bytes[36] = (((xc >> 8) & 0x0F) as u8) | (((yc & 0x0F) as u8) << 4);
             r.bytes[37] = ((yc >> 4) & 0xFF) as u8;
@@ -366,7 +366,8 @@ impl Ds4ExReport {
     }
 }
 
-#[repr(C)]
+// FIX #5: ViGEmBusShared.h defines _DS4_SUBMIT_REPORT_EX under #include <pshpack1.h> (71 bytes).
+#[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct Ds4SubmitReportEx {
     size: u32,
@@ -414,13 +415,12 @@ impl Drop for SendHandle {
     }
 }
 
-/// Global emergency registry so `Ctrl+C` or panics unplug active kernel targets cleanly.
 static ACTIVE_TARGETS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 static HOOKS_INSTALLED: Once = Once::new();
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     emergency_unplug_all();
-    0 // allow default handler chain to continue
+    0
 }
 
 pub fn install_vigem_cleanup_hooks() {
@@ -448,16 +448,10 @@ pub fn emergency_unplug_all() {
     }
 }
 
-/// Discovers the live `ViGEmBus` symbolic link path if the kernel driver is installed & running.
 pub fn find_vigembus_device_path() -> Option<String> {
     let mut len_wchars: u32 = 0;
     let cr = unsafe {
-        CM_Get_Device_Interface_List_SizeW(
-            &mut len_wchars,
-            &GUID_DEVINTERFACE_VIGEM,
-            null(),
-            0, // CM_GET_DEVICE_INTERFACE_LIST_PRESENT
-        )
+        CM_Get_Device_Interface_List_SizeW(&mut len_wchars, &GUID_DEVINTERFACE_VIGEM, null(), 0)
     };
     if cr != 0 || len_wchars <= 1 {
         return None;
@@ -484,12 +478,10 @@ pub fn find_vigembus_device_path() -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..first_nul]))
 }
 
-/// True if `ViGEmBus.sys` is installed, running, and exposing its device interface.
 pub fn is_vigembus_ready() -> bool {
     find_vigembus_device_path().is_some()
 }
 
-/// Connection to `\\?\ROOT#SYSTEM#...#{96e42b22-f5e9-42f8-b043-ed0f932f014f}`.
 pub struct VigemBusConnection {
     bus_handle: Arc<SendHandle>,
     next_serial: AtomicU32,
@@ -532,7 +524,6 @@ impl VigemBusConnection {
         })
     }
 
-    /// Plugs in a new virtual Xbox 360 or DualShock 4 target and optionally starts rumble notifications.
     pub fn plugin_target<F>(
         &self,
         kind: VigemTargetKind,
@@ -601,7 +592,6 @@ impl VigemBusConnection {
     }
 }
 
-/// Active kernel virtual controller (`Xbox360Wired` or `DualShock4Wired`).
 pub struct VigemVirtualTarget {
     bus_handle: Arc<SendHandle>,
     submit_event: SendHandle,
@@ -620,32 +610,39 @@ impl VigemVirtualTarget {
             serial_no: self.serial_no,
             report: *report,
         };
-        overlapped_ioctl_in(
+        match overlapped_ioctl_in(
             self.bus_handle.0,
             self.submit_event.0,
             IOCTL_XUSB_SUBMIT_REPORT,
             &req,
-        )
-        .map_err(VigemError::SubmitFailed)
+        ) {
+            // FIX #6: Win32 error 259 (ERROR_NO_MORE_ITEMS / STATUS_NO_MORE_ENTRIES) means no game
+            // or XInput/HID consumer currently has a pending USB Interrupt-IN URB queued. Matches ViGEmClient.cpp.
+            Ok(()) | Err(ERROR_NO_MORE_ITEMS_CODE) => Ok(()),
+            Err(e) => Err(VigemError::SubmitFailed(e)),
+        }
     }
 
     /// Submits a full 63-byte DualShock 4 state update including touchpad & IMU (`DS4_SUBMIT_REPORT_EX`).
     pub fn submit_ds4_ex(&self, report: &Ds4ExReport) -> Result<(), VigemError> {
         let req = Ds4SubmitReportEx {
-            size: size_of::<Ds4SubmitReportEx>() as u32,
+            size: size_of::<Ds4SubmitReportEx>() as u32, // 71 bytes
             serial_no: self.serial_no,
             report: report.bytes,
         };
-        overlapped_ioctl_in(
+        match overlapped_ioctl_in(
             self.bus_handle.0,
             self.submit_event.0,
             IOCTL_DS4_SUBMIT_REPORT,
             &req,
-        )
-        .map_err(VigemError::SubmitFailed)
+        ) {
+            // FIX #6: hidclass.sys uses on-demand HID polling on virtual DS4; ERROR_NO_MORE_ITEMS (259)
+            // simply indicates no consumer handle is currently polling PendingUsbInRequests.
+            Ok(()) | Err(ERROR_NO_MORE_ITEMS_CODE) => Ok(()),
+            Err(e) => Err(VigemError::SubmitFailed(e)),
+        }
     }
 
-    /// Unplugs the virtual controller from Windows immediately.
     pub fn unplug(&mut self) {
         if self.unplugged {
             return;
@@ -653,7 +650,6 @@ impl VigemVirtualTarget {
         self.unplugged = true;
         self.stop_flag.store(true, Ordering::SeqCst);
 
-        // Cancel any pending overlapped notification IRP on this bus handle before joining worker.
         unsafe {
             CancelIoEx(self.bus_handle.0, null());
         }
@@ -672,7 +668,6 @@ impl VigemVirtualTarget {
 
 impl Drop for VigemVirtualTarget {
     fn drop(&mut self) {
-        self.unplugged = false.then_some(false).unwrap_or(self.unplugged);
         self.unplug();
     }
 }
@@ -861,7 +856,7 @@ mod tests {
         assert_eq!(size_of::<XusbReport>(), 12);
         assert_eq!(size_of::<XusbSubmitReport>(), 20);
         assert_eq!(size_of::<XusbRequestNotification>(), 12);
-        assert_eq!(size_of::<Ds4SubmitReportEx>(), 72);
+        assert_eq!(size_of::<Ds4SubmitReportEx>(), 71);
         assert_eq!(size_of::<Ds4RequestNotification>(), 16);
     }
 
@@ -869,10 +864,10 @@ mod tests {
     fn ds4_ex_63_byte_report_roundtrips_through_protocol_parser() {
         let ex = Ds4ExReport::build(
             0.0,
-            -1.0, // full up -> LY = 0
+            -1.0,
             0.0,
             0.0,
-            1.0, // full L2 -> 255
+            1.0,
             0.5,
             ds4_buttons::CROSS | ds4_buttons::SHOULDER_RIGHT,
             ds4_buttons::DPAD_EAST,

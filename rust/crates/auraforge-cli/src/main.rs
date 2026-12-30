@@ -1,8 +1,9 @@
-//! `auraforge-cli` — Headless Kernel Driver Inspector & Virtual Pad Test Harness.
+//! `auraforge-cli` — Headless Kernel Driver Inspector, Engine Smoke Tester & Virtual Pad Harness.
 //! Works with OR without a physical DualSense connected:
 //!   cargo run -p auraforge-cli -- --status
-//!   cargo run -p auraforge-cli -- --emulate x360 --seconds 3
-//!   cargo run -p auraforge-cli -- --emulate ds4 --seconds 3
+//!   cargo run -p auraforge-cli -- --emulate x360 --seconds 2
+//!   cargo run -p auraforge-cli -- --emulate ds4 --seconds 2
+//!   cargo run -p auraforge-cli -- --engine-smoke
 
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,11 +16,13 @@ use auraforge_drivers::vigem_ioctl::{
     ds4_buttons, xusb_buttons, Ds4ExReport, GameFeedbackEvent, VigemBusConnection, VigemError,
     VigemTargetKind, XusbReport,
 };
+use auraforge_engine::EngineSupervisor;
 use auraforge_protocol::math::{shape_radial_stick, StickCurve, StickShapingParams};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut emulate_mode: Option<VigemTargetKind> = None;
+    let mut engine_smoke = false;
     let mut seconds: u64 = 4;
 
     let mut i = 0;
@@ -40,6 +43,10 @@ fn main() {
                 }
                 i += 2;
             }
+            "--engine-smoke" => {
+                engine_smoke = true;
+                i += 1;
+            }
             "--status" => {
                 i += 1;
             }
@@ -50,6 +57,10 @@ fn main() {
     }
 
     print_driver_status();
+
+    if engine_smoke {
+        run_engine_smoke_test();
+    }
 
     if let Some(kind) = emulate_mode {
         run_virtual_pad_demo(kind, seconds);
@@ -93,6 +104,24 @@ fn print_driver_status() {
             }
         );
     }
+}
+
+fn run_engine_smoke_test() {
+    println!("\n=== Starting Lock-Free EngineSupervisor Smoke Test ===");
+    let mut sup = EngineSupervisor::start_default();
+    thread::sleep(Duration::from_millis(80));
+    let snap = sup.snapshot();
+    println!(
+        "  [OK] ArcSwap Snapshot Loaded: {} Profiles | {} Connected Pads | {} Remembered Pads",
+        snap.profiles.len(),
+        snap.connected_slots.len(),
+        snap.known_controllers.len()
+    );
+    for (i, p) in snap.profiles.iter().enumerate() {
+        println!("    Profile [{}]: {} ({:?})", i + 1, p.name, p.output_target);
+    }
+    sup.shutdown();
+    println!("  [OK] EngineSupervisor shut down cleanly.");
 }
 
 fn run_virtual_pad_demo(kind: VigemTargetKind, seconds: u64) {
@@ -154,6 +183,7 @@ fn run_virtual_pad_demo(kind: VigemTargetKind, seconds: u64) {
     let start = Instant::now();
     let total = Duration::from_secs(seconds);
     let mut frame: u8 = 0;
+    let mut ds4_ts: u16 = 0;
 
     while start.elapsed() < total {
         let t = start.elapsed().as_secs_f64();
@@ -176,6 +206,9 @@ fn run_virtual_pad_demo(kind: VigemTargetKind, seconds: u64) {
             }
             VigemTargetKind::DualShock4Wired => {
                 let touch_x = ((trig * 1919.0).round() as u16).min(1919);
+                // FIX #7: Use wrapping_add(1500) (~8ms in 5.33us ticks) so the 16-bit DS4 hardware
+                // clock wraps naturally past 65,535 without panicking in debug builds.
+                ds4_ts = ds4_ts.wrapping_add(1500);
                 let rep = Ds4ExReport::build(
                     sx,
                     sy,
@@ -187,7 +220,7 @@ fn run_virtual_pad_demo(kind: VigemTargetKind, seconds: u64) {
                     ds4_buttons::DPAD_NONE,
                     0,
                     frame & 0x3F,
-                    frame as u16 * 750,
+                    ds4_ts,
                     [0, 0, 0],
                     [0, 8192, 0],
                     Some((1, touch_x, 470)),

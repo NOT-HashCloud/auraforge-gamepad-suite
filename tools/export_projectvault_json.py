@@ -5,8 +5,7 @@ if present on disk so importing updates cards & note tabs in place with zero dup
 current real UTC epoch milliseconds so Firebase Realtime Database sync accepts changes immediately.
 
 Usage:
-    python .\\tools\\export_projectvault_json.py --done 1A
-    python .\\tools\\export_projectvault_json.py --done 1A,1B
+    python .\\tools\\export_projectvault_json.py --done 1A,1B,2A
 """
 from __future__ import annotations
 
@@ -61,6 +60,7 @@ def build_vault_payload(done_sprints: set[str]) -> dict:
 
     sprint_order = ["1A", "1B", "2A", "2B", "3A", "3B"]
     next_sprint = next((s for s in sprint_order if s not in done_sprints), "COMPLETE")
+    tag = lambda code: " [DONE]" if code in done_sprints else ""
 
     note_defs = [
         (
@@ -73,12 +73,12 @@ def build_vault_payload(done_sprints: set[str]) -> dict:
                 "- Branch main   : Frozen Python v2.1 golden reference (pygame-ce, pywebview, hidapi, vgamepad)\n"
                 f"- Branch v3-rust: Native Rust v3.0 6-crate workspace (Done: {', '.join(sorted(done_sprints)) or 'Bootstrap'} | Next: {next_sprint})\n\n"
                 "6-Crate Workspace (rust\\Cargo.toml - verified on rustc 1.100.1):\n"
-                "1. auraforge-protocol : Pure codecs (0x02/0x31, byte-38 valid_flag2, CRC32, 0x05 IMU, 17 DSX triggers, 0x82/0x83 calib) [DONE - 4e129e3]\n"
-                "2. auraforge-drivers  : Direct Win32 IOCTLs for \\\\.\\HidHide (64KB buffer), ViGEmBus (X360 + DS4_REPORT_EX), SendInput, blocking hidapi\n"
-                "3. auraforge-audio    : Win11 Process-Loopback WASAPI -> USB 4ch VCM haptics + BT biquad envelope + Audio Doctor\n"
-                "4. auraforge-engine   : 4-pad supervisor, WM_DEVICECHANGE hot-swap, ArcSwap<UiSnapshot>, DSX UDP :6969, auto-profiles\n"
-                "5. auraforge-cli      : Headless test runner & golden-vector verifier\n"
-                "6. auraforge-app      : winit 0.30 + egui 0.38.1 + egui_glow + tray-icon 0.22.0 (0 MB VRAM when closed to tray)"
+                f"1. auraforge-protocol : Pure codecs (0x02/0x31, byte-38 valid_flag2, CRC32, 0x05 IMU, 17 DSX triggers, 0x82/0x83 calib){tag('1A')}\n"
+                f"2. auraforge-drivers  : Direct Win32 IOCTLs for \\\\.\\HidHide (64KB buffer), ViGEmBus (X360 + 71B DS4_REPORT_EX), SendInput, blocking hidapi{tag('1B')}\n"
+                f"3. auraforge-audio    : Win11 Process-Loopback WASAPI -> USB 4ch VCM haptics + BT biquad envelope + Audio Doctor{tag('2B')}\n"
+                f"4. auraforge-engine   : 4-pad supervisor, USB/BT hot-swap, ArcSwap<EngineUiSnapshot>, Pro Gyro Ratchet, Edge paddles, profile migrator{tag('2A')}\n"
+                f"5. auraforge-cli      : Headless test runner, ViGEm X360/DS4 harness & golden-vector verifier{tag('1B')}\n"
+                f"6. auraforge-app      : winit 0.30 + egui 0.38.1 + egui_glow + tray-icon 0.22.0 (0 MB VRAM when closed to tray){tag('3B')}"
             ),
         ),
         (
@@ -86,11 +86,12 @@ def build_vault_payload(done_sprints: set[str]) -> dict:
             "Locked Wire Protocols & Workflows",
             (
                 "Non-Negotiable Protocol Fixes Locked in v3-rust:\n"
-                "- DualSense 47B common[38] = 0x02 | 0x04 (fixes Python index 39 off-by-one valid_flag2 bug).\n"
+                "- DualSense 47B common[38] = 0x02 | 0x04 (FIX #1: fixes Python index 39 off-by-one valid_flag2 bug).\n"
                 "- BT 0x31 (78B): [0x31, (seq<<4)&0xF0, 0x10, common[0..47], ..., crc32_le(0xA2 + pkt[0..74])].\n"
                 "- DualSense Edge (0x0DF2): data[9] bits 0x10 Fn-L, 0x20 Fn-R, 0x40 Paddle-L, 0x80 Paddle-R.\n"
                 "- Sensor Timestamp: data[27..31] u32 0.33us clock vs Windows QPC for radio vs host jitter split.\n"
-                "- HidHide Direct IOCTL: Pre-allocate 65,536-byte buffer on GET_* to bypass HidHideCLI.exe Win11 26200+/26300 crash.\n"
+                "- HidHide Direct IOCTL (FIX #3): Pre-allocate 65,536-byte buffer on GET_* to bypass HidHideCLI.exe Win11 26200+/26300 crash.\n"
+                "- ViGEmBus DS4_SUBMIT_REPORT_EX (FIX #5/#6/#7): #[repr(C, packed)] 71-byte struct + ERROR_NO_MORE_ITEMS (259) idle handling + wrapping 16-bit clock.\n"
                 "- Stick Calibration: 2-Stage Sandbox (0x82/0x83 RAM preview -> double-confirmed 0x80/0x81 NVS flash; blocked on Edge).\n\n"
                 "Mandatory Closeout Step After Every Sprint:\n"
                 "1. python .\\tools\\export_projectvault_json.py --done <SPRINT_LIST>\n"
@@ -128,7 +129,7 @@ def build_vault_payload(done_sprints: set[str]) -> dict:
             "item_af_04",
             "Day 1 - Sprint 1A: auraforge-protocol crate",
             sprint_bucket("1A"),
-            "Completed (commit 4e129e3): DualSense/Edge/DS4 codecs, byte-38 valid_flag2, 17 DSX trigger modes, 0x05 IMU, 0.33us clock, 0x82/0x83 calib, curves & 5/5 cargo tests passing (0 warnings)."
+            "Completed (commit 4e129e3): DualSense/Edge/DS4 codecs, byte-38 valid_flag2, 17 DSX trigger modes, 0x05 IMU, 0.33us clock, 0x82/0x83 calib, curves & 5/5 cargo tests passing."
             if "1A" in done_sprints
             else "DualSense/Edge/DS4 codecs, 17 DSX trigger modes, 0x05 IMU, 0.33us clock, 0x82/0x83 calib, curves & cargo test against golden_vectors.json.",
         ),
@@ -136,13 +137,17 @@ def build_vault_payload(done_sprints: set[str]) -> dict:
             "item_af_05",
             "Day 1 - Sprint 1B: auraforge-drivers crate",
             sprint_bucket("1B"),
-            "Blocking hidapi, USB-first probe, direct \\\\.\\HidHide 64KB IOCTLs, direct ViGEmBus X360 + DS4_REPORT_EX, SendInput.",
+            "Completed (commit 5a7fb94 + Fixes #4-#7): Blocking hidapi, direct \\\\.\\HidHide 64KB IOCTLs, direct ViGEmBus X360 + 71B packed DS4_REPORT_EX verified with live kernel rumble callbacks, SendInput."
+            if "1B" in done_sprints
+            else "Blocking hidapi, USB-first probe, direct \\\\.\\HidHide 64KB IOCTLs, direct ViGEmBus X360 + DS4_REPORT_EX, SendInput.",
         ),
         (
             "item_af_06",
             "Day 2 - Sprint 2A: auraforge-engine core",
             sprint_bucket("2A"),
-            "4-pad supervisor, USB/BT hot-swap, ArcSwap<UiSnapshot>, Touchpad-Touch Gyro Ratchet, Natural Gyro + Flick Stick, Edge paddles, profile migrator.",
+            "Completed: 4-pad supervisor, USB/BT hot-swap, lock-free ArcSwap<EngineUiSnapshot>, Honest Untested grades, Touchpad-Touch Gyro Ratchet, Natural Gyro + Flick Stick, Edge paddles, Python/DS4W/DSX profile migrator."
+            if "2A" in done_sprints
+            else "4-pad supervisor, USB/BT hot-swap, ArcSwap<UiSnapshot>, Touchpad-Touch Gyro Ratchet, Natural Gyro + Flick Stick, Edge paddles, profile migrator.",
         ),
         (
             "item_af_07",
@@ -227,7 +232,7 @@ def build_vault_payload(done_sprints: set[str]) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--done", default="1A", help="Comma-separated completed sprint codes, e.g. 1A,1B")
+    parser.add_argument("--done", default="1A", help="Comma-separated completed sprint codes, e.g. 1A,1B,2A")
     args = parser.parse_args()
     done_set = {s.strip().upper() for s in args.done.split(",") if s.strip()}
 
