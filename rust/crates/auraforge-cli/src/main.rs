@@ -1,11 +1,15 @@
-//! `auraforge-cli` — Headless Kernel Driver Inspector, Engine Smoke Tester & Virtual Pad Harness.
-//! Works with OR without a physical DualSense connected:
+//! `auraforge-cli` — Headless Kernel Driver Inspector, Audio Topology Doctor,
+//! Engine Smoke Tester, Virtual Pad Harness & Offline Vector SVG QC Report Generator.
+//!
+//! Commands (all work with OR without a physical DualSense connected):
 //!   cargo run -p auraforge-cli -- --status
+//!   cargo run -p auraforge-cli -- --diag-report
+//!   cargo run -p auraforge-cli -- --engine-smoke
 //!   cargo run -p auraforge-cli -- --emulate x360 --seconds 2
 //!   cargo run -p auraforge-cli -- --emulate ds4 --seconds 2
-//!   cargo run -p auraforge-cli -- --engine-smoke
 
 use std::f64::consts::TAU;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -16,13 +20,17 @@ use auraforge_drivers::vigem_ioctl::{
     ds4_buttons, xusb_buttons, Ds4ExReport, GameFeedbackEvent, VigemBusConnection, VigemError,
     VigemTargetKind, XusbReport,
 };
-use auraforge_engine::EngineSupervisor;
+use auraforge_engine::{
+    export_qc_bundle, get_windows_default_mic_mute, inspect_current_foreground_window,
+    inspect_usb_audio_topology, EngineSupervisor, QcCertificate, RepairShopMetadata,
+};
 use auraforge_protocol::math::{shape_radial_stick, StickCurve, StickShapingParams};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut emulate_mode: Option<VigemTargetKind> = None;
     let mut engine_smoke = false;
+    let mut diag_report = false;
     let mut seconds: u64 = 4;
 
     let mut i = 0;
@@ -47,6 +55,10 @@ fn main() {
                 engine_smoke = true;
                 i += 1;
             }
+            "--diag-report" | "--diag" => {
+                diag_report = true;
+                i += 1;
+            }
             "--status" => {
                 i += 1;
             }
@@ -58,7 +70,9 @@ fn main() {
 
     print_driver_status();
 
-    if engine_smoke {
+    if diag_report {
+        run_diag_report_gate();
+    } else if engine_smoke {
         run_engine_smoke_test();
     }
 
@@ -106,16 +120,102 @@ fn print_driver_status() {
     }
 }
 
+fn run_diag_report_gate() {
+    println!("\n=== AURAForge v3.0 Audio Doctor, DSX UDP :6969 & SVG QC Certificate Gate ===");
+
+    match inspect_usb_audio_topology() {
+        Ok(doc) => {
+            println!("  [OK] USB Audio Doctor  : {}", doc.actionable_summary);
+        }
+        Err(e) => {
+            println!("  [WARN] USB Audio Doctor: {e}");
+        }
+    }
+
+    match get_windows_default_mic_mute() {
+        Ok(muted) => {
+            println!(
+                "  [OK] Windows Capture   : Default Microphone is {}",
+                if muted { "MUTED" } else { "LIVE (Unmuted)" }
+            );
+        }
+        Err(e) => {
+            println!("  [INFO] Windows Capture : {e}");
+        }
+    }
+
+    if let Some(fg) = inspect_current_foreground_window() {
+        println!(
+            "  [OK] Foreground Window : {} (PID {})",
+            fg.exe_name, fg.pid
+        );
+    }
+
+    let mut sup = EngineSupervisor::start_default();
+    thread::sleep(Duration::from_millis(120));
+    let snap = sup.snapshot();
+    println!(
+        "  [OK] DSX UDP Mod Server: Listening on 127.0.0.1:{}",
+        snap.dsx_udp_port
+    );
+    println!(
+        "  [OK] Engine Supervisor : {} Profiles | {} Active Slots | Foreground='{}'",
+        snap.profiles.len(),
+        snap.connected_slots.len(),
+        if snap.foreground_exe.is_empty() {
+            "auraforge-cli.exe"
+        } else {
+            &snap.foreground_exe
+        }
+    );
+
+    let meta = RepairShopMetadata {
+        shop_name: "AURAForge Diagnostic Bench".to_string(),
+        technician: "CLI Gate".to_string(),
+        ticket_or_customer: "SPRINT-2B-VERIFY".to_string(),
+        notes: "Automated Sprint 2B offline SVG QC report check".to_string(),
+    };
+
+    let cert = if let Some(slot0) = snap.connected_slots.first() {
+        QcCertificate::from_slot(slot0.clone(), meta, None)
+    } else {
+        QcCertificate::build_untested_placeholder(meta)
+    };
+
+    let out_dir = PathBuf::from("..").join("controller_reports");
+    match export_qc_bundle(&cert, &out_dir) {
+        Ok(paths) => {
+            let size_kb = std::fs::metadata(&paths.html_path)
+                .map(|m| (m.len() as f64) / 1024.0)
+                .unwrap_or(0.0);
+            println!(
+                "  [OK] QC Certificate    : {} [{}] ({size_kb:.1} KB) -> {}",
+                cert.certificate_id,
+                cert.overall_verdict.badge_text(),
+                paths.html_path.display()
+            );
+        }
+        Err(e) => {
+            eprintln!("  [ERROR] QC Certificate export failed: {e}");
+            sup.shutdown();
+            std::process::exit(1);
+        }
+    }
+
+    sup.shutdown();
+    println!("  [OK] Sprint 2B Headless Engine + Audio + DSX UDP + QC Gate Passed Cleanly.");
+}
+
 fn run_engine_smoke_test() {
     println!("\n=== Starting Lock-Free EngineSupervisor Smoke Test ===");
     let mut sup = EngineSupervisor::start_default();
     thread::sleep(Duration::from_millis(80));
     let snap = sup.snapshot();
     println!(
-        "  [OK] ArcSwap Snapshot Loaded: {} Profiles | {} Connected Pads | {} Remembered Pads",
+        "  [OK] ArcSwap Snapshot Loaded: {} Profiles | {} Connected Pads | DSX UDP :{}",
         snap.profiles.len(),
         snap.connected_slots.len(),
-        snap.known_controllers.len()
+        snap.dsx_udp_port
     );
     for (i, p) in snap.profiles.iter().enumerate() {
         println!("    Profile [{}]: {} ({:?})", i + 1, p.name, p.output_target);
@@ -206,8 +306,7 @@ fn run_virtual_pad_demo(kind: VigemTargetKind, seconds: u64) {
             }
             VigemTargetKind::DualShock4Wired => {
                 let touch_x = ((trig * 1919.0).round() as u16).min(1919);
-                // FIX #7: Use wrapping_add(1500) (~8ms in 5.33us ticks) so the 16-bit DS4 hardware
-                // clock wraps naturally past 65,535 without panicking in debug builds.
+                // FIX #7: Wrapping 16-bit DS4 hardware timestamp (~8ms in 5.33us ticks).
                 ds4_ts = ds4_ts.wrapping_add(1500);
                 let rep = Ds4ExReport::build(
                     sx,

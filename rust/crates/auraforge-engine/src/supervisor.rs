@@ -1,12 +1,11 @@
 //! Lock-Free 4-Controller Supervisor (`auraforge-engine::supervisor`):
 //! - Manages up to 4 concurrent Sony controllers (`DualSense`, `DualSense Edge`, `DualShock 4`).
-//! - Event-driven `notify_device_change()` hook for Win32 `WM_DEVICECHANGE` + automatic 2.0s
-//!   Bluetooth -> wired USB hot-promotion (`has_active_usb_candidate`).
-//! - Publishes immutable `EngineUiSnapshot` frames via `Arc<ArcSwap<EngineUiSnapshot>>` so the
-//!   60 FPS UI reads telemetry with **zero mutex locking** and never stalls 1000 Hz HID I/O.
-//! - Enforces `.unslop-anything/chart.md` **Honest Telemetry**: every axis, 2D circularity radar,
-//!   switch chatter counter, and IMU drift metric starts as `DiagnosticGrade::Untested` until measured.
-//! - Persists offline `"My Controllers"` registry (`%APPDATA%\AURAForge\known_controllers.json`).
+//! - Integrates **DSX UDP `:6969` Mod Server**, **Event-Driven Foreground Game Watcher**
+//!   (`SetWinEventHook` -> per-game auto-profile + Windows 11 Per-Process Audio Loopback PID),
+//!   **4-Channel USB VCM / Bluetooth Biquad Audio-to-Haptics**, **USB Audio Topology Doctor**,
+//!   **`B16` Windows Default Mic Mute** (synced with DualSense orange Mic LED), and **Offline
+//!   Vector SVG QC Certificate Export** (with Before/After Hall-Effect/TMR repair comparison).
+//! - Publishes immutable `EngineUiSnapshot` frames via `Arc<ArcSwap<EngineUiSnapshot>>`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -17,6 +16,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
+use auraforge_audio::{
+    apply_one_click_audio_doctor_fix, get_windows_default_mic_mute, inspect_usb_audio_topology,
+    sample_default_microphone_level, toggle_windows_default_mic_mute, AudioHapticsConfig,
+    AudioHapticsEngine, MicLevelReading, UsbAudioDoctorReport,
+};
 use auraforge_drivers::hid_worker::{
     enumerate_sony_gamepads, has_active_usb_candidate, GamepadReadOutcome, SonyGamepadDevice,
 };
@@ -37,10 +41,17 @@ use auraforge_protocol::triggers::{
 use hidapi::HidApi;
 use serde::{Deserialize, Serialize};
 
+use crate::dsx_udp::{
+    DsxSlotOverride, DsxUdpServer, DEFAULT_DSX_UDP_PORT, DEFAULT_MOD_WATCHDOG_TIMEOUT,
+};
+use crate::game_watcher::ForegroundGameWatcher;
 use crate::mapper::{EngineChordEvent, MappedFrameOutput, ProfileMapper, UnifiedPadInput};
 use crate::profiles::{
     get_appdata_auraforge_dir, load_or_migrate_profiles, save_v3_profiles, ControllerProfile,
     LightbarMode, PhysicalButton,
+};
+use crate::qc_reports::{
+    append_qc_history, export_qc_bundle, QcCertificate, RepairShopMetadata,
 };
 
 pub const MAX_CONTROLLER_SLOTS: usize = 4;
@@ -184,7 +195,17 @@ pub struct EngineUiSnapshot {
     pub driver_health: DriverHealthReport,
     pub chatter_config: ChatterConfig,
     pub foreground_exe: String,
+    pub foreground_pid: u32,
+    pub dsx_udp_port: u16,
+    pub dsx_udp_packets: u64,
     pub dsx_udp_override_active: bool,
+    pub audio_haptics: AudioHapticsConfig,
+    pub audio_doctor: Option<UsbAudioDoctorReport>,
+    pub mic_level: MicLevelReading,
+    pub windows_mic_muted: Option<bool>,
+    pub has_before_repair_baseline: bool,
+    pub last_exported_qc_html: Option<String>,
+    pub last_system_notice: String,
 }
 
 impl Default for EngineUiSnapshot {
@@ -205,7 +226,17 @@ impl Default for EngineUiSnapshot {
             },
             chatter_config: ChatterConfig::default(),
             foreground_exe: String::new(),
+            foreground_pid: 0,
+            dsx_udp_port: 0,
+            dsx_udp_packets: 0,
             dsx_udp_override_active: false,
+            audio_haptics: AudioHapticsConfig::default(),
+            audio_doctor: None,
+            mic_level: MicLevelReading::default(),
+            windows_mic_muted: None,
+            has_before_repair_baseline: false,
+            last_exported_qc_html: None,
+            last_system_notice: String::new(),
         }
     }
 }
@@ -238,6 +269,19 @@ pub enum EngineCommand {
         mic_led: Option<MicLedMode>,
     },
     NotifyForegroundExecutable(String),
+    NotifyForegroundProcess { pid: u32, exe_name: String },
+    SetAudioHapticsConfig(AudioHapticsConfig),
+    TriggerSpeakerTestChirp { duration_ms: u32 },
+    RefreshAudioDoctor,
+    RunAudioDoctorFix,
+    SampleMicrophoneLevel { duration_ms: u64 },
+    ToggleWindowsMicMute,
+    CaptureBeforeRepairBaseline { slot: usize },
+    ExportQcCertificate {
+        slot: usize,
+        metadata: RepairShopMetadata,
+        out_dir: PathBuf,
+    },
     StepHardwareStickCalibration { slot: usize, action: StickCalibCommand },
     Shutdown,
 }
@@ -545,6 +589,8 @@ impl ActiveSlot {
         (((worst + 0.02) * 100.0).ceil() as u8).clamp(3, 30)
     }
 
+    /// Ingests one packet frame; returns `true` if `B16 MicMute` requested a Windows system mic toggle.
+    #[allow(clippy::too_many_arguments)]
     fn ingest_unified_frame(
         &mut self,
         input: &UnifiedPadInput,
@@ -552,8 +598,11 @@ impl ActiveSlot {
         profiles: &[ControllerProfile],
         chatter_cfg: &ChatterConfig,
         send_input: &mut Win32SendInput,
-    ) {
+        dsx_override: Option<&DsxSlotOverride>,
+        bt_audio_haptics: (u8, u8),
+    ) -> bool {
         let now_sec = input.host_time_sec;
+        let mut wants_win_mic_toggle = false;
 
         if let Some(prev_sec) = self.last_packet_sec {
             let dt_ms = ((now_sec - prev_sec) * 1000.0) as f32;
@@ -652,7 +701,7 @@ impl ActiveSlot {
         }
 
         if profiles.is_empty() {
-            return;
+            return false;
         }
         let prof_idx = self.profile_idx.min(profiles.len() - 1);
         let mut active_prof = profiles[prof_idx].clone();
@@ -691,7 +740,7 @@ impl ActiveSlot {
                     };
                 }
                 EngineChordEvent::ToggleWindowsDefaultMicMute => {
-                    self.status_message = "B16 -> Toggled Windows Mic Mute".to_string();
+                    wants_win_mic_toggle = true;
                 }
             }
         }
@@ -719,8 +768,9 @@ impl ActiveSlot {
             }
         }
 
-        self.flush_physical_outputs(&active_prof, &mapped);
+        self.flush_physical_outputs(&active_prof, &mapped, dsx_override, bt_audio_haptics);
         self.last_mapped = Some(mapped);
+        wants_win_mic_toggle
     }
 
     fn finish_hands_off_calibration(&mut self) {
@@ -756,7 +806,13 @@ impl ActiveSlot {
         );
     }
 
-    fn flush_physical_outputs(&mut self, prof: &ControllerProfile, mapped: &MappedFrameOutput) {
+    fn flush_physical_outputs(
+        &mut self,
+        prof: &ControllerProfile,
+        mapped: &MappedFrameOutput,
+        dsx_override: Option<&DsxSlotOverride>,
+        bt_audio_haptics: (u8, u8),
+    ) {
         if let Ok(mut inbox) = self.feedback_inbox.lock() {
             if let Some(ev) = inbox.take() {
                 let l = ((ev.large_motor as f64) * prof.rumble_boost)
@@ -780,7 +836,19 @@ impl ActiveSlot {
         let game_l = self.held_game_rumble.0.max(self.pulse_rumble.0);
         let game_r = self.held_game_rumble.1.max(self.pulse_rumble.1);
 
-        let rgb = match prof.lightbar_mode {
+        // Over wireless Bluetooth, blend WASAPI biquad envelope haptics seamlessly with trigger haptics.
+        let hap_l = if self.is_bluetooth {
+            mapped.trigger_haptic_motors.0.max(bt_audio_haptics.0)
+        } else {
+            mapped.trigger_haptic_motors.0
+        };
+        let hap_r = if self.is_bluetooth {
+            mapped.trigger_haptic_motors.1.max(bt_audio_haptics.1)
+        } else {
+            mapped.trigger_haptic_motors.1
+        };
+
+        let base_rgb = match prof.lightbar_mode {
             LightbarMode::ManualRgb => prof.lightbar_rgb,
             LightbarMode::ProfileBlue => [0, 80, 255],
             LightbarMode::Off => [0, 0, 0],
@@ -801,36 +869,56 @@ impl ActiveSlot {
             }
         };
 
+        let rgb = dsx_override
+            .and_then(|ov| ov.rgb)
+            .unwrap_or(base_rgb);
+        let player_leds = dsx_override
+            .and_then(|ov| ov.player_leds_count)
+            .unwrap_or(prof.player_leds);
+        let mic_led = dsx_override
+            .and_then(|ov| ov.mic_led)
+            .unwrap_or(self.mic_led_override);
+
         let Some(dev) = self.device.as_mut() else {
             return;
         };
 
         if dev.candidate.model.is_dualsense_family() {
+            let eff_l2 = dsx_override
+                .and_then(|ov| ov.l2_effect)
+                .unwrap_or(prof.l2_effect);
+            let eff_r2 = dsx_override
+                .and_then(|ov| ov.r2_effect)
+                .unwrap_or(prof.r2_effect);
+
             let (l2_bytes, r2_bytes) = if self.triggers_muted_by_chord {
                 (TRIGGER_OFF_BYTES, TRIGGER_OFF_BYTES)
-            } else if prof.mirror_rumble_to_triggers && (game_l > 12 || game_r > 12) {
+            } else if dsx_override.is_none()
+                && prof.mirror_rumble_to_triggers
+                && (game_l > 12 || game_r > 12)
+            {
                 (
                     rumble_to_trigger_effect(game_l, 2).encode(prof.trigger_intensity),
                     rumble_to_trigger_effect(game_r, 2).encode(prof.trigger_intensity),
                 )
             } else {
                 (
-                    prof.l2_effect.encode(prof.trigger_intensity),
-                    prof.r2_effect.encode(prof.trigger_intensity),
+                    eff_l2.encode(prof.trigger_intensity),
+                    eff_r2.encode(prof.trigger_intensity),
                 )
             };
 
             let state = DualSenseOutputState {
                 game_rumble_left: game_l,
                 game_rumble_right: game_r,
-                haptic_rumble_left: mapped.trigger_haptic_motors.0,
-                haptic_rumble_right: mapped.trigger_haptic_motors.1,
+                haptic_rumble_left: hap_l,
+                haptic_rumble_right: hap_r,
                 l2_bytes,
                 r2_bytes,
                 rgb,
-                player_leds_count: prof.player_leds,
+                player_leds_count: player_leds,
                 player_led_brightness: LedBrightness::High,
-                mic_led: self.mic_led_override,
+                mic_led,
                 compat_vibration2: true,
             };
 
@@ -843,8 +931,8 @@ impl ActiveSlot {
             }
         } else if now.duration_since(self.last_output_push) >= Duration::from_millis(32) {
             let ds4_out = Ds4OutputState {
-                rumble_left_heavy: game_l.max(mapped.trigger_haptic_motors.0),
-                rumble_right_light: game_r.max(mapped.trigger_haptic_motors.1),
+                rumble_left_heavy: game_l.max(hap_l),
+                rumble_right_light: game_r.max(hap_r),
                 rgb,
                 flash_on: 0,
                 flash_off: 0,
@@ -1013,27 +1101,59 @@ pub struct EngineSupervisor {
     cmd_tx: mpsc::Sender<EngineCommand>,
     rescan_requested: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    fg_watcher: Option<ForegroundGameWatcher>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl EngineSupervisor {
+    /// Starts production engine with DSX UDP `:6969` discovery files and `SetWinEventHook` Game Watcher.
     pub fn start_default() -> Self {
-        Self::start_with_appdata_dir(get_appdata_auraforge_dir())
+        Self::start_with_options(
+            get_appdata_auraforge_dir(),
+            DEFAULT_DSX_UDP_PORT,
+            true,
+            true,
+        )
     }
 
+    /// Starts isolated engine instance (ephemeral UDP port `0`, no global discovery file overwrite).
     pub fn start_with_appdata_dir(appdata_dir: PathBuf) -> Self {
+        Self::start_with_options(appdata_dir, 0, false, false)
+    }
+
+    pub fn start_with_options(
+        appdata_dir: PathBuf,
+        preferred_udp_port: u16,
+        write_dsx_port_files: bool,
+        enable_foreground_hook: bool,
+    ) -> Self {
         let profiles = load_or_migrate_profiles(&appdata_dir);
         let known_map = load_known_controllers(&appdata_dir);
 
-        // FIX #9: Create ONE single-owner HidHideController for the engine's lifetime and move it
-        // into the worker thread so periodic health checks never trigger crash-recovery uncloaking.
+        // FIX #9: Single-owner HidHideController for the engine's lifetime.
         let hidhide = HidHideController::new(appdata_dir.join("hidhide_state.json"));
         let health = build_driver_health(&hidhide, None);
+
+        // Bind DSX UDP Mod Server (falling back to OS ephemeral port if another DSX app owns 6969).
+        let dsx_server = DsxUdpServer::start(
+            preferred_udp_port,
+            write_dsx_port_files,
+            DEFAULT_MOD_WATCHDOG_TIMEOUT,
+        )
+        .or_else(|_| DsxUdpServer::start(0, false, DEFAULT_MOD_WATCHDOG_TIMEOUT))
+        .ok();
+        let dsx_port = dsx_server.as_ref().map(|s| s.port()).unwrap_or(0);
+
+        let audio_doctor = inspect_usb_audio_topology().ok();
+        let windows_mic_muted = get_windows_default_mic_mute().ok();
 
         let initial = EngineUiSnapshot {
             profiles: profiles.clone(),
             known_controllers: known_map.values().cloned().collect(),
             driver_health: health.clone(),
+            dsx_udp_port: dsx_port,
+            audio_doctor: audio_doctor.clone(),
+            windows_mic_muted,
             ..EngineUiSnapshot::default()
         };
 
@@ -1041,6 +1161,18 @@ impl EngineSupervisor {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let rescan_requested = Arc::new(AtomicBool::new(true));
         let running = Arc::new(AtomicBool::new(true));
+
+        let fg_watcher = if enable_foreground_hook {
+            let tx_fg = cmd_tx.clone();
+            Some(ForegroundGameWatcher::start(move |ev| {
+                let _ = tx_fg.send(EngineCommand::NotifyForegroundProcess {
+                    pid: ev.pid,
+                    exe_name: ev.exe_name,
+                });
+            }))
+        } else {
+            None
+        };
 
         let snap_clone = Arc::clone(&snapshot);
         let rescan_clone = Arc::clone(&rescan_requested);
@@ -1053,6 +1185,9 @@ impl EngineSupervisor {
                 known_map,
                 hidhide,
                 health,
+                dsx_server,
+                audio_doctor,
+                windows_mic_muted,
                 cmd_rx,
                 snap_clone,
                 rescan_clone,
@@ -1065,6 +1200,7 @@ impl EngineSupervisor {
             cmd_tx,
             rescan_requested,
             running,
+            fg_watcher,
             worker: Some(worker),
         }
     }
@@ -1085,6 +1221,9 @@ impl EngineSupervisor {
     }
 
     pub fn shutdown(&mut self) {
+        if let Some(mut fg) = self.fg_watcher.take() {
+            fg.stop();
+        }
         if self.running.swap(false, Ordering::SeqCst) {
             let _ = self.cmd_tx.send(EngineCommand::Shutdown);
             if let Some(jh) = self.worker.take() {
@@ -1127,6 +1266,21 @@ fn build_driver_health(hidhide: &HidHideController, api_opt: Option<&HidApi>) ->
     }
 }
 
+struct ExtraUiState<'a> {
+    foreground_exe: &'a str,
+    foreground_pid: u32,
+    dsx_udp_port: u16,
+    dsx_udp_packets: u64,
+    dsx_udp_override_active: bool,
+    audio_haptics: AudioHapticsConfig,
+    audio_doctor: &'a Option<UsbAudioDoctorReport>,
+    mic_level: MicLevelReading,
+    windows_mic_muted: Option<bool>,
+    has_before_repair_baseline: bool,
+    last_exported_qc_html: &'a Option<String>,
+    last_system_notice: &'a str,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_ui_snapshot(
     snapshot_swap: &ArcSwap<EngineUiSnapshot>,
@@ -1136,7 +1290,7 @@ fn publish_ui_snapshot(
     known_map: &BTreeMap<String, KnownControllerRecord>,
     driver_health: &DriverHealthReport,
     chatter_cfg: ChatterConfig,
-    foreground_exe: &str,
+    extra: ExtraUiState<'_>,
     now_sec: f64,
 ) {
     let clamped_active = if slots.is_empty() {
@@ -1154,8 +1308,18 @@ fn publish_ui_snapshot(
         known_controllers: known_map.values().cloned().collect(),
         driver_health: driver_health.clone(),
         chatter_config: chatter_cfg,
-        foreground_exe: foreground_exe.to_string(),
-        dsx_udp_override_active: false,
+        foreground_exe: extra.foreground_exe.to_string(),
+        foreground_pid: extra.foreground_pid,
+        dsx_udp_port: extra.dsx_udp_port,
+        dsx_udp_packets: extra.dsx_udp_packets,
+        dsx_udp_override_active: extra.dsx_udp_override_active,
+        audio_haptics: extra.audio_haptics,
+        audio_doctor: extra.audio_doctor.clone(),
+        mic_level: extra.mic_level,
+        windows_mic_muted: extra.windows_mic_muted,
+        has_before_repair_baseline: extra.has_before_repair_baseline,
+        last_exported_qc_html: extra.last_exported_qc_html.clone(),
+        last_system_notice: extra.last_system_notice.to_string(),
     };
     snapshot_swap.store(Arc::new(snap));
 }
@@ -1167,6 +1331,9 @@ fn run_supervisor_worker(
     mut known_map: BTreeMap<String, KnownControllerRecord>,
     mut hidhide: HidHideController,
     mut driver_health: DriverHealthReport,
+    mut dsx_server: Option<DsxUdpServer>,
+    mut audio_doctor: Option<UsbAudioDoctorReport>,
+    mut windows_mic_muted: Option<bool>,
     cmd_rx: mpsc::Receiver<EngineCommand>,
     snapshot_swap: Arc<ArcSwap<EngineUiSnapshot>>,
     rescan_requested: Arc<AtomicBool>,
@@ -1177,8 +1344,21 @@ fn run_supervisor_worker(
     let mut slots: Vec<ActiveSlot> = Vec::new();
     let mut vigem_bus = VigemBusConnection::connect().ok();
     let mut send_input = Win32SendInput::new();
+    let mut audio_engine = AudioHapticsEngine::new();
+    let mut audio_haptics_cfg = AudioHapticsConfig::default();
+    let mut mic_level = MicLevelReading::default();
     let chatter_cfg = ChatterConfig::default();
     let mut foreground_exe = String::new();
+    let mut foreground_pid: u32 = 0;
+    let mut before_repair_baseline: Option<QcCertificate> = None;
+    let mut last_exported_qc_html: Option<String> = None;
+    let mut last_system_notice = String::new();
+
+    let dsx_port = dsx_server.as_ref().map(|s| s.port()).unwrap_or(0);
+    let dsx_timeout = dsx_server
+        .as_ref()
+        .map(|s| s.watchdog_timeout())
+        .unwrap_or(DEFAULT_MOD_WATCHDOG_TIMEOUT);
 
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     let mut last_ui_publish = Instant::now() - Duration::from_secs(1);
@@ -1188,7 +1368,7 @@ fn run_supervisor_worker(
         let now_sec = start_clock.elapsed().as_secs_f64();
 
         let first_cmd = if slots.is_empty() && !rescan_requested.load(Ordering::Relaxed) {
-            cmd_rx.recv_timeout(Duration::from_millis(120)).ok()
+            cmd_rx.recv_timeout(Duration::from_millis(60)).ok()
         } else {
             cmd_rx.try_recv().ok()
         };
@@ -1235,7 +1415,6 @@ fn run_supervisor_worker(
                 EngineCommand::ApplyRecommendedDeadzoneToProfile { slot } => {
                     if let Some(s) = slots.iter_mut().find(|s| s.slot_index == slot) {
                         let rec = (s.recommended_deadzone_pct() as f64) / 100.0;
-                        // FIX #8: Clone `p.name` and end mutable borrow of `profiles` before calling `save_v3_profiles`.
                         let updated_name = if let Some(p) = profiles.get_mut(s.profile_idx) {
                             p.left_stick.deadzone = rec;
                             p.right_stick.deadzone = rec;
@@ -1410,6 +1589,106 @@ fn run_supervisor_worker(
                                 profiles[match_idx].name
                             );
                         }
+                        last_system_notice =
+                            format!("Auto-switched to '{}' ({exe_name})", profiles[match_idx].name);
+                    }
+                }
+                EngineCommand::NotifyForegroundProcess { pid, exe_name } => {
+                    foreground_pid = pid;
+                    foreground_exe = exe_name.clone();
+                    audio_engine.set_target_game_pid(pid);
+                    if let Some(match_idx) =
+                        profiles.iter().position(|p| p.matches_executable(&exe_name))
+                    {
+                        for s in &mut slots {
+                            s.profile_idx = match_idx;
+                            s.status_message = format!(
+                                "Auto-switched to '{}' ({exe_name})",
+                                profiles[match_idx].name
+                            );
+                        }
+                        last_system_notice =
+                            format!("Auto-switched to '{}' ({exe_name})", profiles[match_idx].name);
+                    }
+                }
+                EngineCommand::SetAudioHapticsConfig(new_cfg) => {
+                    audio_haptics_cfg = new_cfg;
+                    audio_engine.update_config(new_cfg);
+                    last_system_notice = if new_cfg.enabled {
+                        "Audio-to-Haptics enabled (Win11 Per-Process WASAPI)".to_string()
+                    } else {
+                        "Audio-to-Haptics stopped".to_string()
+                    };
+                }
+                EngineCommand::TriggerSpeakerTestChirp { duration_ms } => {
+                    audio_engine.trigger_speaker_chirp(duration_ms);
+                    last_system_notice =
+                        "Playing 48 kHz DualSense USB Speaker sweep (140Hz -> 1.4kHz)".to_string();
+                }
+                EngineCommand::RefreshAudioDoctor => {
+                    audio_doctor = inspect_usb_audio_topology().ok();
+                    windows_mic_muted = get_windows_default_mic_mute().ok();
+                }
+                EngineCommand::RunAudioDoctorFix => match apply_one_click_audio_doctor_fix() {
+                    Ok(msg) => {
+                        last_system_notice = msg;
+                        audio_doctor = inspect_usb_audio_topology().ok();
+                    }
+                    Err(e) => {
+                        last_system_notice = format!("Audio Doctor error: {e}");
+                    }
+                },
+                EngineCommand::SampleMicrophoneLevel { duration_ms } => {
+                    if let Ok(reading) = sample_default_microphone_level(duration_ms) {
+                        mic_level = reading;
+                        last_system_notice = format!(
+                            "Mic level: {:.1} dBFS ({})",
+                            reading.db_fs,
+                            if reading.signal_present {
+                                "Signal Detected"
+                            } else {
+                                "Quiet / Muted"
+                            }
+                        );
+                    }
+                }
+                EngineCommand::ToggleWindowsMicMute => {
+                    execute_windows_mic_toggle(&mut slots, &mut windows_mic_muted, &mut last_system_notice);
+                }
+                EngineCommand::CaptureBeforeRepairBaseline { slot } => {
+                    if let Some(s) = slots.iter().find(|s| s.slot_index == slot) {
+                        let snap = s.build_snapshot(&profiles, now_sec);
+                        before_repair_baseline = Some(QcCertificate::from_slot(
+                            snap,
+                            RepairShopMetadata::default(),
+                            None,
+                        ));
+                        last_system_notice =
+                            "Captured 'Before Repair' baseline for Hall/TMR comparison".to_string();
+                    }
+                }
+                EngineCommand::ExportQcCertificate {
+                    slot,
+                    metadata,
+                    out_dir,
+                } => {
+                    let cert = if let Some(s) = slots.iter().find(|s| s.slot_index == slot) {
+                        let snap = s.build_snapshot(&profiles, now_sec);
+                        QcCertificate::from_slot(snap, metadata, before_repair_baseline.as_ref())
+                    } else {
+                        QcCertificate::build_untested_placeholder(metadata)
+                    };
+
+                    match export_qc_bundle(&cert, &out_dir) {
+                        Ok(paths) => {
+                            append_qc_history(&appdata_dir, &cert);
+                            let html_str = paths.html_path.to_string_lossy().into_owned();
+                            last_system_notice = format!("Exported QC Certificate -> {html_str}");
+                            last_exported_qc_html = Some(html_str);
+                        }
+                        Err(e) => {
+                            last_system_notice = format!("QC export failed: {e}");
+                        }
                     }
                 }
                 EngineCommand::StepHardwareStickCalibration { slot, action } => {
@@ -1424,7 +1703,12 @@ fn run_supervisor_worker(
             break;
         }
 
-        // FIX #9: Publish snapshot immediately on command mutations (< 1 ms latency) before any SetupDi scan.
+        let dsx_snap = dsx_server.as_ref().map(|s| s.snapshot());
+        let (dsx_pkts, dsx_live) = match &dsx_snap {
+            Some(sn) => (sn.packets_received, sn.any_live(Instant::now(), dsx_timeout)),
+            None => (0, false),
+        };
+
         if commands_processed {
             last_ui_publish = Instant::now();
             publish_ui_snapshot(
@@ -1435,7 +1719,20 @@ fn run_supervisor_worker(
                 &known_map,
                 &driver_health,
                 chatter_cfg,
-                &foreground_exe,
+                ExtraUiState {
+                    foreground_exe: &foreground_exe,
+                    foreground_pid,
+                    dsx_udp_port: dsx_port,
+                    dsx_udp_packets: dsx_pkts,
+                    dsx_udp_override_active: dsx_live,
+                    audio_haptics: audio_haptics_cfg,
+                    audio_doctor: &audio_doctor,
+                    mic_level,
+                    windows_mic_muted,
+                    has_before_repair_baseline: before_repair_baseline.is_some(),
+                    last_exported_qc_html: &last_exported_qc_html,
+                    last_system_notice: &last_system_notice,
+                },
                 now_sec,
             );
         }
@@ -1445,7 +1742,6 @@ fn run_supervisor_worker(
 
         if should_scan {
             last_scan = Instant::now();
-            // FIX #9: Share ONE HidApi instance across health + slot discovery instead of double SetupDi scans.
             let api_opt = HidApi::new().ok();
             driver_health = build_driver_health(&hidhide, api_opt.as_ref());
             if let Some(api) = api_opt.as_ref() {
@@ -1453,8 +1749,19 @@ fn run_supervisor_worker(
             }
         }
 
+        // Sync Slot 0 presence & battery % into DSX UDP Server for bidirectional mod replies
+        if let Some(srv) = &dsx_server {
+            if let Some(s0) = slots.first() {
+                srv.sync_telemetry_for_replies(true, s0.battery_pct);
+            } else {
+                srv.sync_telemetry_for_replies(false, 0);
+            }
+        }
+
+        let bt_audio_motors = audio_engine.bluetooth_haptic_motors();
         let per_slot_timeout_ms = if slots.len() <= 1 { 8 } else { 2 };
         let mut disconnected_indices = Vec::new();
+        let mut b16_toggle_requested = false;
 
         for (vec_idx, slot) in slots.iter_mut().enumerate() {
             if slot.is_bluetooth
@@ -1468,6 +1775,11 @@ fn run_supervisor_worker(
                     }
                 }
             }
+
+            let slot_dsx_ov = dsx_snap.as_ref().and_then(|sn| {
+                let ov = sn.slots.get(slot.slot_index)?;
+                ov.is_live(Instant::now(), dsx_timeout).then_some(ov)
+            });
 
             let read_res = match slot.device.as_mut() {
                 Some(dev) => dev.read_next_frame(per_slot_timeout_ms),
@@ -1488,31 +1800,43 @@ fn run_supervisor_worker(
                     slot.transport_hint = transport_hint;
                     let sensor_dt_sec = clock_jitter.map(|c| c.sensor_dt_ms / 1000.0);
                     let unified = UnifiedPadInput::from_dualsense(&frame, now_sec, sensor_dt_sec);
-                    slot.ingest_unified_frame(
+                    if slot.ingest_unified_frame(
                         &unified,
                         clock_jitter,
                         &profiles,
                         &chatter_cfg,
                         &mut send_input,
-                    );
+                        slot_dsx_ov,
+                        bt_audio_motors,
+                    ) {
+                        b16_toggle_requested = true;
+                    }
                 }
                 Ok(GamepadReadOutcome::DualShock4 { frame }) => {
                     slot.is_bluetooth = frame.is_bluetooth;
                     slot.battery_pct = frame.battery_pct;
                     slot.battery_state = format!("{:?}", frame.battery_state);
                     let unified = UnifiedPadInput::from_ds4(&frame, now_sec, None);
-                    slot.ingest_unified_frame(
+                    if slot.ingest_unified_frame(
                         &unified,
                         None,
                         &profiles,
                         &chatter_cfg,
                         &mut send_input,
-                    );
+                        slot_dsx_ov,
+                        bt_audio_motors,
+                    ) {
+                        b16_toggle_requested = true;
+                    }
                 }
                 Err(_) => {
                     disconnected_indices.push(vec_idx);
                 }
             }
+        }
+
+        if b16_toggle_requested {
+            execute_windows_mic_toggle(&mut slots, &mut windows_mic_muted, &mut last_system_notice);
         }
 
         for idx in disconnected_indices.into_iter().rev() {
@@ -1529,6 +1853,11 @@ fn run_supervisor_worker(
 
         if Instant::now().duration_since(last_ui_publish) >= Duration::from_millis(16) {
             last_ui_publish = Instant::now();
+            let dsx_snap_now = dsx_server.as_ref().map(|s| s.snapshot());
+            let (pkts_now, live_now) = match &dsx_snap_now {
+                Some(sn) => (sn.packets_received, sn.any_live(Instant::now(), dsx_timeout)),
+                None => (0, false),
+            };
             publish_ui_snapshot(
                 &snapshot_swap,
                 active_slot_idx,
@@ -1537,12 +1866,29 @@ fn run_supervisor_worker(
                 &known_map,
                 &driver_health,
                 chatter_cfg,
-                &foreground_exe,
+                ExtraUiState {
+                    foreground_exe: &foreground_exe,
+                    foreground_pid,
+                    dsx_udp_port: dsx_port,
+                    dsx_udp_packets: pkts_now,
+                    dsx_udp_override_active: live_now,
+                    audio_haptics: audio_haptics_cfg,
+                    audio_doctor: &audio_doctor,
+                    mic_level,
+                    windows_mic_muted,
+                    has_before_repair_baseline: before_repair_baseline.is_some(),
+                    last_exported_qc_html: &last_exported_qc_html,
+                    last_system_notice: &last_system_notice,
+                },
                 now_sec,
             );
         }
     }
 
+    audio_engine.stop();
+    if let Some(mut srv) = dsx_server.take() {
+        srv.stop();
+    }
     send_input.release_all();
     for mut s in slots {
         if let Some(mut vp) = s.virtual_pad.take() {
@@ -1550,6 +1896,39 @@ fn run_supervisor_worker(
         }
     }
     let _ = hidhide.uncloak_owned();
+}
+
+fn execute_windows_mic_toggle(
+    slots: &mut [ActiveSlot],
+    windows_mic_muted: &mut Option<bool>,
+    last_system_notice: &mut String,
+) {
+    match toggle_windows_default_mic_mute() {
+        Ok(muted) => {
+            *windows_mic_muted = Some(muted);
+            let led = if muted {
+                MicLedMode::SolidOrange
+            } else {
+                MicLedMode::Off
+            };
+            for s in slots.iter_mut() {
+                s.mic_led_override = led;
+                s.status_message = if muted {
+                    "Windows Mic MUTED (Mic LED Orange)".to_string()
+                } else {
+                    "Windows Mic LIVE".to_string()
+                };
+            }
+            *last_system_notice = if muted {
+                "Windows Default Microphone Muted".to_string()
+            } else {
+                "Windows Default Microphone Unmuted".to_string()
+            };
+        }
+        Err(e) => {
+            *last_system_notice = format!("Mic mute unavailable: {e}");
+        }
+    }
 }
 
 fn discover_and_promote_slots(
@@ -1844,6 +2223,7 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::UdpSocket;
     use auraforge_protocol::dualsense::{TouchFinger, DUALSENSE_PID};
 
     #[test]
@@ -1892,7 +2272,16 @@ mod tests {
         };
         frame.set_pressed(PhysicalButton::Ps, true);
         frame.set_pressed(PhysicalButton::DRight, true);
-        slot.ingest_unified_frame(&frame, None, &profiles, &chatter, &mut send_in);
+        let mic_req = slot.ingest_unified_frame(
+            &frame,
+            None,
+            &profiles,
+            &chatter,
+            &mut send_in,
+            None,
+            (0, 0),
+        );
+        assert!(!mic_req);
         assert_eq!(slot.profile_idx, 1);
     }
 
@@ -1909,7 +2298,6 @@ mod tests {
             name: "Unit Test Profile".to_string(),
         });
 
-        // Poll with deadline so initial Windows SetupDi HID enumeration never causes a flaky race.
         let deadline = Instant::now() + Duration::from_millis(1500);
         let mut found = false;
         while Instant::now() < deadline {
@@ -1925,6 +2313,70 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         assert!(found, "Created profile did not appear in ArcSwap snapshot");
+
+        sup.shutdown();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn supervisor_integrates_dsx_udp_mods_foreground_auto_profile_and_qc_export() {
+        let tmp_dir = std::env::temp_dir().join("auraforge_sprint_2b_int_test");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let mut sup = EngineSupervisor::start_with_appdata_dir(tmp_dir.clone());
+        let udp_port = sup.snapshot().dsx_udp_port;
+        assert_ne!(udp_port, 0);
+
+        // 1. Link profile #1 to "eldenring.exe" and simulate foreground window switch
+        let mut p1 = sup.snapshot().profiles[1].clone();
+        p1.linked_executables = vec!["eldenring.exe".to_string()];
+        sup.send_command(EngineCommand::UpdateProfile {
+            profile_idx: 1,
+            profile: p1,
+        });
+        sup.send_command(EngineCommand::NotifyForegroundProcess {
+            pid: 4242,
+            exe_name: "eldenring.exe".to_string(),
+        });
+
+        // 2. Send a live DSX UDP TriggerUpdate packet to the supervisor's bound port
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mod_pkt = r#"{"Instructions":[{"type":"TriggerUpdate","parameters":[0,2,"Weapon"]}]}"#;
+        client
+            .send_to(mod_pkt.as_bytes(), ("127.0.0.1", udp_port))
+            .unwrap();
+
+        // 3. Export an offline QC certificate bundle via EngineCommand
+        let qc_dir = tmp_dir.join("reports");
+        sup.send_command(EngineCommand::ExportQcCertificate {
+            slot: 0,
+            metadata: RepairShopMetadata {
+                shop_name: "AURAForge Unit Lab".to_string(),
+                technician: "FK".to_string(),
+                ticket_or_customer: "SPRINT-2B".to_string(),
+                notes: String::new(),
+            },
+            out_dir: qc_dir,
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        let mut ok_all = false;
+        while Instant::now() < deadline {
+            let s = sup.snapshot();
+            if s.foreground_pid == 4242
+                && s.foreground_exe == "eldenring.exe"
+                && s.dsx_udp_packets >= 1
+                && s.dsx_udp_override_active
+                && s.last_exported_qc_html.is_some()
+            {
+                let html_path = s.last_exported_qc_html.as_ref().unwrap();
+                assert!(Path::new(html_path).exists());
+                ok_all = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ok_all, "Sprint 2B supervisor integration check timed out");
 
         sup.shutdown();
         let _ = fs::remove_dir_all(&tmp_dir);

@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 auraforge-protocol = { path = "../auraforge-protocol" }
 auraforge-drivers = { path = "../auraforge-drivers" }
+auraforge-audio = { path = "../auraforge-audio" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 arc-swap = { workspace = true }

@@ -22,6 +22,9 @@ dependencies = [
 [[package]]
 name = "auraforge-audio"
 version = "3.0.0-alpha.1"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "auraforge-cli"
@@ -48,6 +51,7 @@ name = "auraforge-engine"
 version = "3.0.0-alpha.1"
 dependencies = [
  "arc-swap",
+ "auraforge-audio",
  "auraforge-drivers",
  "auraforge-protocol",
  "hidapi",
