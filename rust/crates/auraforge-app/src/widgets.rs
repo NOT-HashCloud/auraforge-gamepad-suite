@@ -1,0 +1,329 @@
+//! Commercial Desktop UI Primitives (`auraforge-app::widgets`):
+//! - Custom vector brand mark + crisp 16x16 sidebar icons
+//! - Win11 / PlayStation pill toggle switch, unified segmented control bar,
+//!   status pills, KPI metric tiles, and styled primary/danger action buttons.
+
+use egui::{
+    Align2, Button, Color32, CornerRadius, FontId, Pos2, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
+};
+
+use crate::theme::Palette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavIcon {
+    Overview,
+    SticksGyro,
+    Remapper,
+    Triggers,
+    Audio,
+    Diagnostics,
+    Settings,
+}
+
+/// Renders the AURAForge geometric brand emblem + wordmark at the top of the sidebar.
+pub fn draw_sidebar_brand(ui: &mut Ui, pal: Palette) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, CornerRadius::same(7), pal.well);
+        p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+
+        let c = rect.center();
+        // Stylized geometric gamepad mark
+        let body = Rect::from_center_size(Pos2::new(c.x, c.y - 1.5), Vec2::new(16.0, 8.5));
+        p.rect_filled(body, CornerRadius::same(4), pal.text_primary);
+        p.line_segment(
+            [Pos2::new(c.x - 6.0, c.y + 1.0), Pos2::new(c.x - 8.5, c.y + 7.0)],
+            Stroke::new(3.2, pal.text_primary),
+        );
+        p.line_segment(
+            [Pos2::new(c.x + 6.0, c.y + 1.0), Pos2::new(c.x + 8.5, c.y + 7.0)],
+            Stroke::new(3.2, pal.text_primary),
+        );
+        let bar = Rect::from_center_size(Pos2::new(c.x, c.y - 2.5), Vec2::new(7.5, 3.0));
+        p.rect_filled(bar, CornerRadius::same(1), pal.accent);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(
+                RichText::new("AURAFORGE")
+                    .strong()
+                    .size(14.5)
+                    .color(pal.text_primary),
+            );
+            ui.label(
+                RichText::new("Gamepad Suite v3.0")
+                    .size(11.0)
+                    .color(pal.text_secondary),
+            );
+        });
+    });
+}
+
+/// Sidebar navigation button with custom vector icon and left accent bar when active.
+pub fn nav_rail_button(
+    ui: &mut Ui,
+    pal: Palette,
+    icon: NavIcon,
+    label: &str,
+    selected: bool,
+) -> Response {
+    let desired = Vec2::new(ui.available_width(), 36.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let p = ui.painter_at(rect);
+
+    let bg = if selected {
+        pal.accent_soft
+    } else if resp.hovered() {
+        pal.well
+    } else {
+        Color32::TRANSPARENT
+    };
+    p.rect_filled(rect, CornerRadius::same(7), bg);
+
+    if selected {
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.min.x + 1.0, rect.min.y + 8.0),
+            Vec2::new(3.0, rect.height() - 16.0),
+        );
+        p.rect_filled(bar, CornerRadius::same(2), pal.accent);
+    }
+
+    let fg = if selected {
+        pal.text_primary
+    } else if resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.text_secondary
+    };
+    let icon_col = if selected { pal.accent } else { fg };
+
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + 22.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    draw_nav_icon(&p, icon_rect, icon, icon_col);
+
+    p.text(
+        Pos2::new(rect.min.x + 38.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        fg,
+    );
+    resp
+}
+
+fn draw_nav_icon(p: &egui::Painter, r: Rect, icon: NavIcon, col: Color32) {
+    let c = r.center();
+    let st = Stroke::new(1.5, col);
+    match icon {
+        NavIcon::Overview => {
+            p.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x, c.y - 1.0), Vec2::new(13.0, 8.0)),
+                CornerRadius::same(3),
+                st,
+                StrokeKind::Inside,
+            );
+            p.circle_filled(Pos2::new(c.x - 3.0, c.y - 1.0), 1.3, col);
+            p.circle_filled(Pos2::new(c.x + 3.0, c.y - 1.0), 1.3, col);
+        }
+        NavIcon::SticksGyro => {
+            p.circle_stroke(c, 6.2, st);
+            p.circle_filled(c, 2.2, col);
+            p.line_segment([Pos2::new(c.x, r.min.y), Pos2::new(c.x, r.min.y + 2.5)], st);
+            p.line_segment([Pos2::new(c.x, r.max.y - 2.5), Pos2::new(c.x, r.max.y)], st);
+        }
+        NavIcon::Remapper => {
+            p.rect_stroke(
+                Rect::from_min_size(Pos2::new(r.min.x + 1.0, r.min.y + 1.0), Vec2::splat(6.0)),
+                CornerRadius::same(1),
+                st,
+                StrokeKind::Inside,
+            );
+            p.rect_stroke(
+                Rect::from_min_size(Pos2::new(c.x + 1.0, c.y + 1.0), Vec2::splat(6.0)),
+                CornerRadius::same(1),
+                st,
+                StrokeKind::Inside,
+            );
+            p.line_segment([Pos2::new(c.x + 1.0, r.min.y + 4.0), Pos2::new(r.max.x - 2.0, r.min.y + 4.0)], st);
+            p.line_segment([Pos2::new(r.min.x + 2.0, c.y + 4.0), Pos2::new(c.x - 1.0, c.y + 4.0)], st);
+        }
+        NavIcon::Triggers => {
+            p.line_segment([Pos2::new(r.min.x + 3.0, r.min.y + 2.0), Pos2::new(r.max.x - 3.0, r.min.y + 2.0)], st);
+            p.line_segment([Pos2::new(r.max.x - 3.0, r.min.y + 2.0), Pos2::new(r.max.x - 5.0, r.max.y - 2.0)], st);
+            p.line_segment([Pos2::new(r.min.x + 3.0, r.min.y + 2.0), Pos2::new(r.min.x + 3.0, c.y + 2.0)], st);
+            p.line_segment([Pos2::new(r.min.x + 3.0, c.y + 2.0), Pos2::new(r.max.x - 5.0, r.max.y - 2.0)], st);
+        }
+        NavIcon::Audio => {
+            for (dx, h) in [(-5.0, 5.0), (-2.0, 11.0), (1.0, 7.5), (4.5, 13.0)] {
+                p.line_segment(
+                    [Pos2::new(c.x + dx, c.y - h * 0.5), Pos2::new(c.x + dx, c.y + h * 0.5)],
+                    Stroke::new(1.8, col),
+                );
+            }
+        }
+        NavIcon::Diagnostics => {
+            let pts = vec![
+                Pos2::new(r.min.x + 1.0, c.y),
+                Pos2::new(r.min.x + 4.5, c.y),
+                Pos2::new(c.x - 1.0, r.min.y + 2.5),
+                Pos2::new(c.x + 2.0, r.max.y - 2.5),
+                Pos2::new(r.max.x - 4.0, c.y),
+                Pos2::new(r.max.x - 1.0, c.y),
+            ];
+            p.add(egui::Shape::line(pts, st));
+        }
+        NavIcon::Settings => {
+            p.circle_stroke(c, 5.2, st);
+            p.circle_stroke(c, 2.0, st);
+        }
+    }
+}
+
+/// Modern Windows 11 / PlayStation pill toggle switch.
+pub fn toggle_switch(ui: &mut Ui, pal: Palette, on: &mut bool) -> Response {
+    let desired = Vec2::new(38.0, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let p = ui.painter_at(rect);
+    let bg = if *on { pal.accent } else { pal.well };
+    let border = if *on { pal.accent } else { pal.hairline };
+    p.rect_filled(rect, CornerRadius::same(10), bg);
+    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let cx = if *on {
+        rect.max.x - 10.0
+    } else {
+        rect.min.x + 10.0
+    };
+    let thumb_col = if *on { Color32::WHITE } else { pal.text_secondary };
+    p.circle_filled(Pos2::new(cx, rect.center().y), 6.5, thumb_col);
+    resp
+}
+
+pub fn labeled_switch(ui: &mut Ui, pal: Palette, label: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if toggle_switch(ui, pal, on).changed() {
+            changed = true;
+        }
+        ui.label(RichText::new(label).color(pal.text_primary));
+    });
+    changed
+}
+
+/// Solid cobalt/accent primary CTA button.
+pub fn primary_button(ui: &mut Ui, pal: Palette, text: &str) -> Response {
+    ui.add(
+        Button::new(RichText::new(text).strong().color(Color32::WHITE))
+            .fill(pal.accent)
+            .stroke(Stroke::new(1.0, pal.accent))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(0.0, 32.0)),
+    )
+}
+
+/// Subtle outlined destructive / stop action button.
+pub fn danger_button(ui: &mut Ui, pal: Palette, text: &str) -> Response {
+    let fill = Color32::from_rgba_unmultiplied(pal.fail.r(), pal.fail.g(), pal.fail.b(), 32);
+    ui.add(
+        Button::new(RichText::new(text).strong().color(pal.fail))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, pal.fail))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(0.0, 32.0)),
+    )
+}
+
+/// Sleek status pill with a live colored indicator dot.
+pub fn status_pill(ui: &mut Ui, pal: Palette, label: &str, dot_color: Color32) {
+    egui::Frame::new()
+        .fill(pal.well)
+        .stroke(Stroke::new(1.0, pal.hairline))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter_at(r).circle_filled(r.center(), 3.5, dot_color);
+                ui.label(RichText::new(label).size(12.0).color(pal.text_primary));
+            });
+        });
+}
+
+/// Clean KPI stat tile for dashboard telemetry.
+pub fn metric_tile(
+    ui: &mut Ui,
+    pal: Palette,
+    eyebrow: &str,
+    value: &str,
+    sub: &str,
+    value_col: Color32,
+) {
+    egui::Frame::new()
+        .fill(pal.panel)
+        .stroke(Stroke::new(1.0, pal.hairline))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_min_width(155.0);
+            ui.label(RichText::new(eyebrow).size(11.0).color(pal.text_secondary));
+            ui.add_space(2.0);
+            ui.label(RichText::new(value).strong().size(16.0).color(value_col));
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).size(11.5).color(pal.text_secondary));
+            }
+        });
+}
+
+/// Section header with crisp title and muted caption.
+pub fn section_header(ui: &mut Ui, pal: Palette, title: &str, subtitle: &str) {
+    ui.label(RichText::new(title).strong().size(15.0).color(pal.text_primary));
+    if !subtitle.is_empty() {
+        ui.label(RichText::new(subtitle).size(12.0).color(pal.text_secondary));
+    }
+    ui.add_space(6.0);
+}
+
+/// Unified segmented pill selector replacing rows of loose buttons.
+pub fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    pal: Palette,
+    current: &mut T,
+    options: &[(&str, T)],
+) -> bool {
+    let mut changed = false;
+    egui::Frame::new()
+        .fill(pal.sidebar)
+        .stroke(Stroke::new(1.0, pal.hairline))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for &(lbl, val) in options {
+                    let active = *current == val;
+                    let btn = Button::new(
+                        RichText::new(lbl)
+                            .size(12.5)
+                            .color(if active { Color32::WHITE } else { pal.text_secondary }),
+                    )
+                    .fill(if active { pal.accent } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add(btn).clicked() && !active {
+                        *current = val;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}

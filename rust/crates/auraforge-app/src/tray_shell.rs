@@ -1,10 +1,12 @@
 //! Window-Destroy System Tray Shell (`auraforge-app::tray_shell`):
-//! - Owns the `winit 0.30` `ApplicationHandler` event loop directly (NOT `eframe::run_native`).
-//! - When closed/minimized to tray while gaming, physically drops `GuiWindowHost` (`HWND` + OpenGL
-//!   context = `None`) so GPU VRAM drops to **0 MB** and RAM stays in single-digit MBs.
-//! - Uses `EventLoopProxy<TrayAction>` so tray clicks wake `ControlFlow::Wait` immediately.
+//! - Attaches the supersampled AURAForge icon to the Win32 Window, Taskbar, Alt+Tab, and System Tray.
+//! - Syncs the native Windows 11 DWM titlebar color & dark mode seamlessly with the active surface theme.
+//! - Caps active UI rendering at 60 FPS (`WaitUntil(16ms)`) and drops `HWND` + OpenGL context
+//!   completely (`0 MB VRAM`) when closed/hidden to tray while gaming.
 
+use std::ffi::c_void;
 use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
 
 use auraforge_engine::EngineSupervisor;
 use egui_glow::Painter;
@@ -14,7 +16,7 @@ use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{Surface, WindowSurface};
 use glutin_winit::DisplayBuilder;
-use raw_window_handle::HasWindowHandle;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 use winit::application::ApplicationHandler;
@@ -23,7 +25,49 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use crate::gui::{render_workspace_ui, AppUiState};
+use crate::icon::{build_tray_icon, build_winit_window_icon};
 use crate::theme::{apply_unslop_style, build_palette, install_fonts, UiThemeConfig};
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut c_void,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+fn apply_win11_titlebar_style(window: &Window, theme_cfg: &UiThemeConfig) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win_h) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win_h.hwnd.get() as *mut c_void;
+    let pal = build_palette(theme_cfg);
+    let dark_mode: i32 = if pal.is_light { 0 } else { 1 };
+    // Win32 COLORREF is 0x00BBGGRR
+    let caption_color: u32 =
+        (pal.sidebar.r() as u32) | ((pal.sidebar.g() as u32) << 8) | ((pal.sidebar.b() as u32) << 16);
+
+    unsafe {
+        // DWMWA_USE_IMMERSIVE_DARK_MODE (20) & DWMWA_CAPTION_COLOR (35) on Windows 11
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            20,
+            (&dark_mode as *const i32) as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            35,
+            (&caption_color as *const u32) as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum TrayAction {
@@ -42,10 +86,13 @@ pub struct GuiWindowHost {
 
 impl GuiWindowHost {
     fn create(event_loop: &ActiveEventLoop, theme_cfg: &UiThemeConfig) -> Result<Self, String> {
-        let attrs = Window::default_attributes()
-            .with_title("AURAForge v3.0 — Gamepad Lab & DSX Engine")
+        let mut attrs = Window::default_attributes()
+            .with_title("AURAForge")
             .with_inner_size(winit::dpi::LogicalSize::new(1240.0, 800.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(1120.0, 740.0));
+            .with_min_inner_size(winit::dpi::LogicalSize::new(1060.0, 680.0));
+        if let Some(ico) = build_winit_window_icon() {
+            attrs = attrs.with_window_icon(Some(ico));
+        }
 
         let template = ConfigTemplateBuilder::new().with_alpha_size(8);
         let (window, gl_config) = DisplayBuilder::new()
@@ -64,6 +111,8 @@ impl GuiWindowHost {
             .map_err(|e| format!("DisplayBuilder failed: {e}"))?;
 
         let window = window.ok_or_else(|| "Failed to create winit window".to_string())?;
+        apply_win11_titlebar_style(&window, theme_cfg);
+
         let raw_handle = window
             .window_handle()
             .map_err(|e| format!("window_handle error: {e}"))?
@@ -97,7 +146,6 @@ impl GuiWindowHost {
         });
 
         let egui_ctx = egui::Context::default();
-        // FIX #17: Load native Windows Segoe UI + Cascadia/Consolas on top of default_fonts.
         install_fonts(&egui_ctx);
 
         let viewport_id = egui_ctx.viewport_id();
@@ -158,6 +206,7 @@ impl GuiWindowHost {
 
         if theme_changed {
             theme_cfg.save(&auraforge_engine::profiles::get_appdata_auraforge_dir());
+            apply_win11_titlebar_style(&self.window, theme_cfg);
         }
 
         self.egui_winit
@@ -199,12 +248,14 @@ struct AuraForgeApp {
     gui: Option<GuiWindowHost>,
     _tray: Option<TrayIcon>,
     start_minimized_to_tray: bool,
+    last_frame: Instant,
 }
 
 impl ApplicationHandler<TrayAction> for AuraForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gui.is_none() && !self.start_minimized_to_tray {
             if let Ok(host) = GuiWindowHost::create(event_loop, &self.theme_cfg) {
+                host.window.request_redraw();
                 self.gui = Some(host);
             }
         }
@@ -244,7 +295,10 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
             return;
         }
 
-        let _ = host.egui_winit.on_window_event(&host.window, &event);
+        let resp = host.egui_winit.on_window_event(&host.window, &event);
+        if resp.repaint {
+            host.window.request_redraw();
+        }
 
         match event {
             WindowEvent::Resized(sz) => {
@@ -252,18 +306,21 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
                 host.window.request_redraw();
             }
             WindowEvent::CloseRequested => {
+                // Drop HWND & OpenGL context completely -> 0 MB VRAM while gaming in tray
                 self.gui = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
             WindowEvent::RedrawRequested => {
+                self.last_frame = Instant::now();
                 let close_tray =
                     host.render_frame(&self.supervisor, &mut self.ui_state, &mut self.theme_cfg);
                 if close_tray {
                     self.gui = None;
                     event_loop.set_control_flow(ControlFlow::Wait);
                 } else {
-                    event_loop.set_control_flow(ControlFlow::Poll);
-                    host.window.request_redraw();
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        self.last_frame + Duration::from_millis(16),
+                    ));
                 }
             }
             _ => {}
@@ -272,36 +329,17 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(host) = self.gui.as_ref() {
-            host.window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Poll);
+            let now = Instant::now();
+            if now.duration_since(self.last_frame) >= Duration::from_millis(16) {
+                host.window.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                self.last_frame + Duration::from_millis(16),
+            ));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
-}
-
-fn build_tray_rgba_icon() -> tray_icon::Icon {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            let border = x < 2 || x >= size - 2 || y < 2 || y >= size - 2;
-            let cross = (x as i32 - 16).abs() < 2 || (y as i32 - 16).abs() < 2;
-            if border || cross {
-                rgba[idx] = 37;
-                rgba[idx + 1] = 99;
-                rgba[idx + 2] = 235;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = 18;
-                rgba[idx + 1] = 18;
-                rgba[idx + 2] = 20;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    tray_icon::Icon::from_rgba(rgba, size, size).expect("tray icon rgba")
 }
 
 pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
@@ -314,7 +352,7 @@ pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
     event_loop.set_control_flow(if start_tray {
         ControlFlow::Wait
     } else {
-        ControlFlow::Poll
+        ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))
     });
     let proxy = event_loop.create_proxy();
 
@@ -336,8 +374,8 @@ pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("AURAForge v3.0 (Click to Open or Quit)")
-        .with_icon(build_tray_rgba_icon())
+        .with_tooltip("AURAForge v3.0")
+        .with_icon(build_tray_icon())
         .build()
         .ok();
 
@@ -348,6 +386,7 @@ pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
         gui: None,
         _tray: tray,
         start_minimized_to_tray: start_tray,
+        last_frame: Instant::now(),
     };
 
     event_loop

@@ -3,10 +3,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod controller_view;
 mod gauges;
 mod gui;
+mod icon;
 mod theme;
 mod tray_shell;
+mod widgets;
 
 fn main() {
     let start_tray = std::env::args().any(|a| a == "--tray" || a == "--minimized");

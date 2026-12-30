@@ -1,9 +1,8 @@
-//! Unslop Monochrome Tool Theme Engine (`auraforge-app::theme`):
-//! - Loads native Windows 11 Segoe UI + Cascadia Mono / Consolas fonts on top of `egui`'s
-//!   `default_fonts` fallback so every glyph renders razor-sharp on 100%-200% DPI displays.
-//! - Enforces `.unslop-anything/chart.md` invariants: flat hairline dividers, zero nested cards,
-//!   tabular monospace telemetry, honest `Untested` neutral states, and `>= 4.5:1` contrast.
-//! - Lets users pick 1 of 4 Surface Presets + 1 Functional Accent Color (persisted in `%APPDATA%\AURAForge\ui_theme.json`).
+//! Commercial Hardware Companion Design System (`auraforge-app::theme`):
+//! - Layered dark surfaces (`canvas` -> `sidebar` -> `card` -> `control_well`) with modern
+//!   `10px` card rounding, `6px` control rounding, crisp `1px` borders, and native Windows 11
+//!   `Segoe UI` + `Cascadia Mono` typography.
+//! - Enforces `>= 4.5:1` contrast floor across all 4 surface presets & single-accent choices.
 
 use std::fs;
 use std::path::Path;
@@ -15,11 +14,9 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Installs native Windows 11 UI & Monospace fonts with `egui`'s embedded `default_fonts` as fallback.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    // FIX #17: Prefer native Windows Segoe UI for crisp proportional labels & Cascadia/Consolas for numbers.
     for ui_path in [
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
@@ -76,10 +73,10 @@ impl SurfacePreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ObsidianDark => "Obsidian Dark",
+            Self::ObsidianDark => "Obsidian Carbon",
             Self::OledPureBlack => "OLED Pure Black",
-            Self::SlateStudio => "Slate Studio",
-            Self::DaylightHighContrast => "Daylight High-Contrast",
+            Self::SlateStudio => "PlayStation Slate",
+            Self::DaylightHighContrast => "Daylight Clean",
         }
     }
 
@@ -119,16 +116,15 @@ impl AccentChoice {
 
     pub fn default_rgb(self) -> [u8; 3] {
         match self {
-            Self::CobaltBlue => [37, 99, 235],
-            Self::SignalAmber => [217, 119, 6],
-            Self::Emerald => [5, 150, 105],
-            Self::Crimson => [220, 38, 38],
-            Self::CustomHex => [37, 99, 235],
+            Self::CobaltBlue => [59, 130, 246],
+            Self::SignalAmber => [245, 158, 11],
+            Self::Emerald => [16, 185, 129],
+            Self::Crimson => [239, 68, 68],
+            Self::CustomHex => [59, 130, 246],
         }
     }
 }
 
-// FIX #11: Derive PartialEq (without Eq) for f32 text_scale, and use egui 0.38 all_styles_mut API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiThemeConfig {
     pub surface: SurfacePreset,
@@ -142,7 +138,7 @@ impl Default for UiThemeConfig {
         Self {
             surface: SurfacePreset::ObsidianDark,
             accent_choice: AccentChoice::CobaltBlue,
-            custom_accent_hex: "#2563EB".to_string(),
+            custom_accent_hex: "#3B82F6".to_string(),
             text_scale: 1.0,
         }
     }
@@ -210,16 +206,16 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 }
 
 fn lighten_for_contrast(c: Color32) -> Color32 {
-    let bg = Color32::from_rgb(18, 18, 20);
+    let bg = Color32::from_rgb(22, 25, 34);
     let mut cur = c;
     for _ in 0..12 {
         if contrast_ratio(cur, bg) >= 4.5 {
             break;
         }
         cur = Color32::from_rgb(
-            cur.r().saturating_add(20),
-            cur.g().saturating_add(20),
-            cur.b().saturating_add(20),
+            cur.r().saturating_add(18),
+            cur.g().saturating_add(18),
+            cur.b().saturating_add(18),
         );
     }
     cur
@@ -233,9 +229,9 @@ fn darken_for_contrast(c: Color32) -> Color32 {
             break;
         }
         cur = Color32::from_rgb(
-            cur.r().saturating_sub(22),
-            cur.g().saturating_sub(22),
-            cur.b().saturating_sub(22),
+            cur.r().saturating_sub(20),
+            cur.g().saturating_sub(20),
+            cur.b().saturating_sub(20),
         );
     }
     cur
@@ -243,12 +239,17 @@ fn darken_for_contrast(c: Color32) -> Color32 {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub is_light: bool,
     pub canvas: Color32,
+    pub sidebar: Color32,
     pub panel: Color32,
+    pub well: Color32,
+    pub hover: Color32,
     pub hairline: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub accent: Color32,
+    pub accent_soft: Color32,
     pub pass: Color32,
     pub warn: Color32,
     pub fail: Color32,
@@ -257,54 +258,75 @@ pub struct Palette {
 
 pub fn build_palette(cfg: &UiThemeConfig) -> Palette {
     let accent = cfg.accent_color32();
+    let accent_soft = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34);
     match cfg.surface {
         SurfacePreset::ObsidianDark => Palette {
-            canvas: Color32::from_rgb(10, 10, 11),
-            panel: Color32::from_rgb(18, 18, 20),
-            hairline: Color32::from_rgb(36, 36, 41),
-            text_primary: Color32::from_rgb(244, 244, 246),
-            text_secondary: Color32::from_rgb(161, 161, 170),
+            is_light: false,
+            canvas: Color32::from_rgb(13, 15, 20),
+            sidebar: Color32::from_rgb(17, 20, 27),
+            panel: Color32::from_rgb(22, 25, 34),
+            well: Color32::from_rgb(29, 34, 46),
+            hover: Color32::from_rgb(38, 44, 58),
+            hairline: Color32::from_rgb(40, 46, 61),
+            text_primary: Color32::from_rgb(242, 245, 250),
+            text_secondary: Color32::from_rgb(154, 164, 184),
             accent,
-            pass: Color32::from_rgb(22, 163, 74),
-            warn: Color32::from_rgb(217, 119, 6),
-            fail: Color32::from_rgb(220, 38, 38),
-            untested: Color32::from_rgb(144, 144, 154),
+            accent_soft,
+            pass: Color32::from_rgb(34, 197, 94),
+            warn: Color32::from_rgb(245, 158, 11),
+            fail: Color32::from_rgb(239, 68, 68),
+            untested: Color32::from_rgb(148, 158, 178),
         },
         SurfacePreset::OledPureBlack => Palette {
-            canvas: Color32::from_rgb(0, 0, 0),
-            panel: Color32::from_rgb(11, 11, 13),
-            hairline: Color32::from_rgb(34, 34, 38),
-            text_primary: Color32::from_rgb(248, 248, 250),
-            text_secondary: Color32::from_rgb(163, 163, 172),
+            is_light: false,
+            canvas: Color32::from_rgb(5, 6, 8),
+            sidebar: Color32::from_rgb(10, 11, 15),
+            panel: Color32::from_rgb(15, 17, 22),
+            well: Color32::from_rgb(24, 27, 35),
+            hover: Color32::from_rgb(34, 38, 49),
+            hairline: Color32::from_rgb(34, 38, 48),
+            text_primary: Color32::from_rgb(246, 248, 252),
+            text_secondary: Color32::from_rgb(156, 164, 180),
             accent,
+            accent_soft,
             pass: Color32::from_rgb(34, 197, 94),
             warn: Color32::from_rgb(245, 158, 11),
             fail: Color32::from_rgb(239, 68, 68),
-            untested: Color32::from_rgb(144, 144, 154),
+            untested: Color32::from_rgb(148, 156, 172),
         },
         SurfacePreset::SlateStudio => Palette {
-            canvas: Color32::from_rgb(15, 20, 26),
-            panel: Color32::from_rgb(23, 30, 38),
-            hairline: Color32::from_rgb(47, 58, 72),
+            is_light: false,
+            canvas: Color32::from_rgb(15, 21, 31),
+            sidebar: Color32::from_rgb(19, 27, 39),
+            panel: Color32::from_rgb(25, 34, 49),
+            well: Color32::from_rgb(34, 46, 65),
+            hover: Color32::from_rgb(44, 58, 80),
+            hairline: Color32::from_rgb(49, 63, 86),
             text_primary: Color32::from_rgb(241, 245, 249),
-            text_secondary: Color32::from_rgb(164, 180, 198),
+            text_secondary: Color32::from_rgb(162, 179, 204),
             accent,
+            accent_soft,
             pass: Color32::from_rgb(34, 197, 94),
             warn: Color32::from_rgb(245, 158, 11),
             fail: Color32::from_rgb(239, 68, 68),
-            untested: Color32::from_rgb(148, 163, 184),
+            untested: Color32::from_rgb(150, 168, 194),
         },
         SurfacePreset::DaylightHighContrast => Palette {
-            canvas: Color32::from_rgb(244, 244, 246),
+            is_light: true,
+            canvas: Color32::from_rgb(241, 244, 249),
+            sidebar: Color32::from_rgb(248, 250, 252),
             panel: Color32::from_rgb(255, 255, 255),
-            hairline: Color32::from_rgb(203, 206, 214),
-            text_primary: Color32::from_rgb(17, 17, 20),
-            text_secondary: Color32::from_rgb(75, 75, 85),
+            well: Color32::from_rgb(236, 240, 246),
+            hover: Color32::from_rgb(225, 231, 240),
+            hairline: Color32::from_rgb(209, 217, 228),
+            text_primary: Color32::from_rgb(15, 23, 42),
+            text_secondary: Color32::from_rgb(71, 85, 105),
             accent,
+            accent_soft,
             pass: Color32::from_rgb(21, 128, 61),
             warn: Color32::from_rgb(180, 83, 9),
             fail: Color32::from_rgb(185, 28, 28),
-            untested: Color32::from_rgb(82, 82, 91),
+            untested: Color32::from_rgb(82, 92, 110),
         },
     }
 }
@@ -325,44 +347,49 @@ pub fn apply_unslop_style(ctx: &egui::Context, cfg: &UiThemeConfig) -> Palette {
 
     visuals.panel_fill = pal.panel;
     visuals.window_fill = pal.panel;
-    visuals.extreme_bg_color = pal.canvas;
-    visuals.faint_bg_color = pal.canvas;
+    visuals.extreme_bg_color = pal.well;
+    visuals.faint_bg_color = pal.sidebar;
     visuals.override_text_color = Some(pal.text_primary);
     visuals.hyperlink_color = pal.accent;
-    visuals.selection.bg_fill = pal.accent.linear_multiply(0.32);
-    visuals.selection.stroke = Stroke::new(2.0, pal.accent);
+    visuals.selection.bg_fill = pal.accent_soft;
+    visuals.selection.stroke = Stroke::new(1.5, pal.accent);
 
-    let zero_r = CornerRadius::same(2);
-    visuals.window_corner_radius = zero_r;
-    visuals.menu_corner_radius = zero_r;
-    visuals.widgets.noninteractive.corner_radius = zero_r;
-    visuals.widgets.inactive.corner_radius = zero_r;
-    visuals.widgets.hovered.corner_radius = zero_r;
-    visuals.widgets.active.corner_radius = zero_r;
-    visuals.widgets.open.corner_radius = zero_r;
+    let r_win = CornerRadius::same(10);
+    let r_ctrl = CornerRadius::same(6);
+    visuals.window_corner_radius = r_win;
+    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = r_ctrl;
+    visuals.widgets.inactive.corner_radius = r_ctrl;
+    visuals.widgets.hovered.corner_radius = r_ctrl;
+    visuals.widgets.active.corner_radius = r_ctrl;
+    visuals.widgets.open.corner_radius = r_ctrl;
 
     visuals.widgets.noninteractive.bg_fill = pal.panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.hairline);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text_primary);
 
-    visuals.widgets.inactive.bg_fill = pal.canvas;
+    visuals.widgets.inactive.bg_fill = pal.well;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.hairline);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text_primary);
 
-    visuals.widgets.hovered.bg_fill = pal.panel;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, pal.accent);
+    visuals.widgets.hovered.bg_fill = pal.hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text_primary);
 
     visuals.widgets.active.bg_fill = pal.accent;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5, pal.accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
 
-    let scale = cfg.text_scale.clamp(0.85, 1.40);
+    visuals.widgets.open.bg_fill = pal.hover;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, pal.accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, pal.text_primary);
+
+    let scale = cfg.text_scale.clamp(0.85, 1.35);
     ctx.all_styles_mut(|style| {
         style.visuals = visuals.clone();
         style
             .text_styles
-            .insert(TextStyle::Heading, FontId::proportional(17.0 * scale));
+            .insert(TextStyle::Heading, FontId::proportional(19.0 * scale));
         style
             .text_styles
             .insert(TextStyle::Body, FontId::proportional(13.5 * scale));
@@ -375,18 +402,27 @@ pub fn apply_unslop_style(ctx: &egui::Context, cfg: &UiThemeConfig) -> Palette {
         style
             .text_styles
             .insert(TextStyle::Monospace, FontId::monospace(12.5 * scale));
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.5);
+        style.spacing.slider_width = 165.0;
     });
 
     pal
 }
 
-pub fn hairline_frame(pal: Palette) -> Frame {
+pub fn card_frame(pal: Palette) -> Frame {
     Frame::new()
         .fill(pal.panel)
         .stroke(Stroke::new(1.0, pal.hairline))
-        .corner_radius(CornerRadius::same(2))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(16))
+}
+
+pub fn well_frame(pal: Palette) -> Frame {
+    Frame::new()
+        .fill(pal.well)
+        .stroke(Stroke::new(1.0, pal.hairline))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(12))
 }
 
@@ -408,21 +444,9 @@ mod tests {
                 text_scale: 1.0,
             };
             let pal = build_palette(&cfg);
-            assert!(
-                contrast_ratio(pal.text_primary, pal.panel) >= 4.5,
-                "{:?} primary text contrast failed",
-                surface
-            );
-            assert!(
-                contrast_ratio(pal.text_secondary, pal.panel) >= 4.5,
-                "{:?} secondary text contrast failed",
-                surface
-            );
-            assert!(
-                contrast_ratio(pal.accent, pal.panel) >= 4.5,
-                "{:?} clamped accent contrast failed",
-                surface
-            );
+            assert!(contrast_ratio(pal.text_primary, pal.panel) >= 4.5);
+            assert!(contrast_ratio(pal.text_secondary, pal.panel) >= 4.5);
+            assert!(contrast_ratio(pal.accent, pal.panel) >= 4.5);
         }
     }
 }
