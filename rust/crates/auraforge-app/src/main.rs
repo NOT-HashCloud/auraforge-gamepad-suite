@@ -1,6 +1,7 @@
 //! `auraforge-app` — Native Rust v3.0 Desktop Entry Point (`winit 0.30` + `egui_glow` + `tray-icon`).
 //! Supports normal GUI launch and `--tray` (starts directly in 0-VRAM Window-Destroy Tray Mode).
 
+mod gauges;
 mod gui;
 mod theme;
 mod tray_shell;

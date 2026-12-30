@@ -22,6 +22,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
+use crate::gauges;
 use crate::gui::{render_workspace_ui, AppUiState};
 use crate::theme::{apply_unslop_style, UiThemeConfig};
 
@@ -107,7 +108,6 @@ impl GuiWindowHost {
             None,
         );
 
-        // FIX #12 & #14: Match egui_glow 0.38.1 Painter::new without unused `mut` and pass `&mut full_output.textures_delta`.
         let painter = Painter::new(gl, "", None, false)
             .map_err(|e| format!("egui_glow Painter::new failed: {e}"))?;
         let _ = painter.max_texture_side();
@@ -172,9 +172,12 @@ impl GuiWindowHost {
         self.painter
             .paint_and_update_textures(dims, ppp, &clipped, &mut full_output.textures_delta);
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
+        let _ = gauges::draw_drift_oscilloscope as fn(&mut egui::Ui, Palette, &auraforge_engine::SlotSnapshot);
         close_to_tray_clicked
     }
 }
+
+use crate::theme::Palette;
 
 impl Drop for GuiWindowHost {
     fn drop(&mut self) {
@@ -243,7 +246,6 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
                 host.window.request_redraw();
             }
             WindowEvent::CloseRequested => {
-                // Drop HWND & OpenGL context completely -> 0 MB VRAM while gaming in tray
                 self.gui = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
@@ -267,7 +269,6 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
             host.window.request_redraw();
             event_loop.set_control_flow(ControlFlow::Poll);
         } else {
-            // Zero-window tray mode: block at 0% CPU until EventLoopProxy wakes us
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
