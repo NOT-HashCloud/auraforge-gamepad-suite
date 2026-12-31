@@ -25,6 +25,13 @@ pub struct AudioHapticsConfig {
     pub passthrough_speaker_ch1_2: bool,
     /// Noise floor gate (`0.0 ..= 0.25`) preventing quiet ambient hum from vibrating over Bluetooth.
     pub bt_gate_threshold: f32,
+    /// FIX #50: When `true`, locks WASAPI Process Loopback onto matched linked-game PIDs across Alt-Tabs.
+    #[serde(default = "default_game_only_loopback")]
+    pub game_only_process_loopback: bool,
+}
+
+fn default_game_only_loopback() -> bool {
+    true
 }
 
 impl Default for AudioHapticsConfig {
@@ -36,6 +43,7 @@ impl Default for AudioHapticsConfig {
             transient_gain: 1.25,
             passthrough_speaker_ch1_2: false,
             bt_gate_threshold: 0.025,
+            game_only_process_loopback: true,
         }
     }
 }

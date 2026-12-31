@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,12 @@ const IID_IPOLICY_CONFIG: Guid = Guid {
     d2: 0x850A,
     d3: 0x41CF,
     d4: [0x9C, 0x72, 0x43, 0x0F, 0x29, 0x02, 0x90, 0xC8],
+};
+const IID_IPOLICY_CONFIG_VISTA: Guid = Guid {
+    d1: 0x568B_9108,
+    d2: 0x44BF,
+    d3: 0x40B4,
+    d4: [0x90, 0x06, 0x86, 0xAF, 0xE5, 0xB5, 0xA6, 0x20],
 };
 const IID_ACTIVATE_COMPLETION_HANDLER: Guid = Guid {
     d1: 0x41D9_49AB,
@@ -802,11 +808,11 @@ pub fn apply_one_click_audio_doctor_fix() -> Result<String, String> {
         }
     }
 
-    // 2. Restore normal PC Speakers/Headset via IPolicyConfig::SetDefaultEndpoint if DualSense hijacked default
+    // FIX #51: Check IPolicyConfig HRESULTs, try IPolicyConfigVista fallback, and warn honestly if still 2-ch Stereo.
     if report.hijacked_default_pc_audio {
         if let Some(pc_id) = &report.fallback_pc_speaker_id {
             let mut raw_pc: *mut c_void = null_mut();
-            let hr = unsafe {
+            let mut hr = unsafe {
                 CoCreateInstance(
                     &CLSID_POLICY_CONFIG_CLIENT,
                     null_mut(),
@@ -815,34 +821,69 @@ pub fn apply_one_click_audio_doctor_fix() -> Result<String, String> {
                     &mut raw_pc,
                 )
             };
+            if hr < 0 || raw_pc.is_null() {
+                raw_pc = null_mut();
+                hr = unsafe {
+                    CoCreateInstance(
+                        &CLSID_POLICY_CONFIG_CLIENT,
+                        null_mut(),
+                        CLSCTX_ALL_VAL,
+                        &IID_IPOLICY_CONFIG_VISTA,
+                        &mut raw_pc,
+                    )
+                };
+            }
             if hr >= 0 {
                 if let Some(policy) = ComRef::from_raw(raw_pc as *mut ComObj<IPolicyConfigVtbl>) {
                     let wide_id = to_wide_z(pc_id);
+                    let mut all_roles_ok = true;
                     for role in 0..=2u32 {
-                        unsafe {
-                            let _ = ((*(*policy.as_ptr()).lp_vtbl).set_default_endpoint)(
+                        let set_hr = unsafe {
+                            ((*(*policy.as_ptr()).lp_vtbl).set_default_endpoint)(
                                 policy.as_ptr(),
                                 wide_id.as_ptr(),
                                 role,
-                            );
+                            )
+                        };
+                        if set_hr < 0 {
+                            all_roles_ok = false;
                         }
                     }
-                    actions.push(format!(
-                        "Restored Default PC Audio -> '{}'",
-                        report
-                            .fallback_pc_speaker_name
-                            .as_deref()
-                            .unwrap_or("PC Speakers")
-                    ));
+                    if all_roles_ok {
+                        actions.push(format!(
+                            "Restored Default PC Audio -> '{}'",
+                            report
+                                .fallback_pc_speaker_name
+                                .as_deref()
+                                .unwrap_or("PC Speakers")
+                        ));
+                    } else {
+                        actions.push(
+                            "Could not switch Default PC Audio automatically (select your PC speakers in Windows Sound)"
+                                .to_string(),
+                        );
+                    }
                 }
+            } else {
+                actions.push(format!(
+                    "IPolicyConfig unavailable (0x{:08X}); switch Default PC Audio manually in Windows Sound",
+                    hr as u32
+                ));
             }
         }
     }
 
+    if report.channels > 0 && report.channels < 4 {
+        actions.push(format!(
+            "Note: DualSense USB is still {}-Channel Stereo (open mmsys.cpl -> Configure Wireless Controller -> Quadraphonic)",
+            report.channels
+        ));
+    }
+
     if actions.is_empty() {
-        Ok("DualSense USB Audio topology is already healthy.".to_string())
+        Ok("DualSense USB Audio topology is already healthy (4-Channel Quadraphonic ready).".to_string())
     } else {
-        Ok(actions.join(" + "))
+        Ok(actions.join(" | "))
     }
 }
 
@@ -936,24 +977,61 @@ pub fn toggle_windows_default_mic_mute() -> Result<bool, String> {
     Ok(target_mute != 0)
 }
 
-/// Samples the default or DualSense capture microphone for `duration_ms` (e.g. `120 ms`) for diagnostics.
+/// Samples the DualSense USB microphone (preferred when connected) or Windows default capture mic.
 pub fn sample_default_microphone_level(duration_ms: u64) -> Result<MicLevelReading, String> {
     let _com = ComGuard::init()?;
     let enumerator = create_enumerator()?;
-    let mut raw_mic: *mut ComObj<ImmDeviceVtbl> = null_mut();
+
+    // FIX #51: Prefer the DualSense / Wireless Controller capture endpoint over the PC's headset mic.
+    let mut chosen_mic: Option<ComRef<ImmDeviceVtbl>> = None;
+    let mut raw_coll: *mut ComObj<ImmDeviceCollectionVtbl> = null_mut();
     if unsafe {
-        ((*(*enumerator.as_ptr()).lp_vtbl).get_default_audio_endpoint)(
+        ((*(*enumerator.as_ptr()).lp_vtbl).enum_audio_endpoints)(
             enumerator.as_ptr(),
             EDATAFLOW_CAPTURE,
-            0,
-            &mut raw_mic,
+            DEVICE_STATE_ACTIVE_VAL,
+            &mut raw_coll,
         )
-    } < 0
+    } >= 0
     {
-        return Err("No active capture microphone".to_string());
+        if let Some(coll) = ComRef::from_raw(raw_coll) {
+            let mut count = 0u32;
+            unsafe {
+                let _ = ((*(*coll.as_ptr()).lp_vtbl).get_count)(coll.as_ptr(), &mut count);
+            }
+            for idx in 0..count {
+                let mut raw_item: *mut ComObj<ImmDeviceVtbl> = null_mut();
+                if unsafe { ((*(*coll.as_ptr()).lp_vtbl).item)(coll.as_ptr(), idx, &mut raw_item) }
+                    >= 0
+                {
+                    if let Some(dev) = ComRef::from_raw(raw_item) {
+                        let (_, friendly) = read_device_id_and_name(&dev);
+                        if is_dualsense_audio_name(&friendly) {
+                            chosen_mic = Some(dev);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
-    let Some(mic) = ComRef::from_raw(raw_mic) else {
-        return Err("Null capture microphone".to_string());
+
+    let mic = if let Some(ds_mic) = chosen_mic {
+        ds_mic
+    } else {
+        let mut raw_mic: *mut ComObj<ImmDeviceVtbl> = null_mut();
+        if unsafe {
+            ((*(*enumerator.as_ptr()).lp_vtbl).get_default_audio_endpoint)(
+                enumerator.as_ptr(),
+                EDATAFLOW_CAPTURE,
+                0,
+                &mut raw_mic,
+            )
+        } < 0
+        {
+            return Err("No active capture microphone".to_string());
+        }
+        ComRef::from_raw(raw_mic).ok_or_else(|| "Null capture microphone".to_string())?
     };
 
     let mut raw_ac: *mut c_void = null_mut();
@@ -1117,11 +1195,15 @@ struct ActivateHandlerVtbl {
     ) -> i32,
 }
 
+// FIX #45: Keep AudioClientActivationParams heap-owned inside ref-counted ActivateHandler so a
+// timeout never leaves Windows holding a dangling stack pointer, and release any late IAudioClient.
 #[repr(C)]
 struct ActivateHandler {
     lp_vtbl: *const ActivateHandlerVtbl,
     ref_count: AtomicU32,
+    abandoned: AtomicBool,
     done_event: *mut c_void,
+    params: AudioClientActivationParams,
     hr_result: Mutex<i32>,
     activated_client: Mutex<usize>,
 }
@@ -1161,6 +1243,13 @@ unsafe extern "system" fn handler_release(this: *mut ActivateHandler) -> u32 {
     let prev = (*this).ref_count.fetch_sub(1, Ordering::SeqCst);
     if prev == 1 {
         let boxed = Box::from_raw(this);
+        if let Ok(mut guard) = boxed.activated_client.lock() {
+            let leftover = *guard;
+            *guard = 0;
+            if leftover != 0 {
+                let _drop_late = ComRef::from_raw(leftover as *mut ComObj<IAudioClientVtbl>);
+            }
+        }
         if !boxed.done_event.is_null() {
             CloseHandle(boxed.done_event);
         }
@@ -1181,8 +1270,18 @@ unsafe extern "system" fn handler_completed(
         if let Ok(mut h_lock) = (*this).hr_result.lock() {
             *h_lock = if hr < 0 { hr } else { act_hr };
         }
-        if let Ok(mut c_lock) = (*this).activated_client.lock() {
-            *c_lock = iface as usize;
+        if (*this).abandoned.load(Ordering::SeqCst) {
+            if !iface.is_null() {
+                let _drop_late = ComRef::from_raw(iface as *mut ComObj<IAudioClientVtbl>);
+            }
+        } else if let Ok(mut c_lock) = (*this).activated_client.lock() {
+            if (*this).abandoned.load(Ordering::SeqCst) {
+                if !iface.is_null() {
+                    let _drop_late = ComRef::from_raw(iface as *mut ComObj<IAudioClientVtbl>);
+                }
+            } else {
+                *c_lock = iface as usize;
+            }
         }
     }
     if !(*this).done_event.is_null() {
@@ -1199,6 +1298,27 @@ type ActivateAudioInterfaceAsyncFn = unsafe extern "system" fn(
     activation_operation: *mut *mut ComObj<IActivateAsyncOpVtbl>,
 ) -> i32;
 
+static ACTIVATE_AUDIO_FN_CACHE: OnceLock<Option<usize>> = OnceLock::new();
+
+fn get_activate_audio_interface_async() -> Result<ActivateAudioInterfaceAsyncFn, String> {
+    let addr_opt = *ACTIVATE_AUDIO_FN_CACHE.get_or_init(|| {
+        let dll_w = to_wide_z("mmdevapi.dll");
+        let h_mod = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+        if h_mod.is_null() {
+            return None;
+        }
+        let fn_ptr =
+            unsafe { GetProcAddress(h_mod, b"ActivateAudioInterfaceAsync\0".as_ptr()) };
+        if fn_ptr.is_null() {
+            None
+        } else {
+            Some(fn_ptr as usize)
+        }
+    });
+    let addr = addr_opt.ok_or_else(|| "ActivateAudioInterfaceAsync unavailable".to_string())?;
+    Ok(unsafe { std::mem::transmute::<usize, ActivateAudioInterfaceAsyncFn>(addr) })
+}
+
 /// Attempts Windows 11 Per-Process Loopback (`VAD\Process_Loopback`) for `target_pid` (48 kHz Stereo Float).
 fn open_win11_process_loopback_client(
     target_pid: u32,
@@ -1207,17 +1327,7 @@ fn open_win11_process_loopback_client(
         return Err("PID 0 is not valid for process loopback".to_string());
     }
 
-    let dll_w = to_wide_z("mmdevapi.dll");
-    let h_mod = unsafe { LoadLibraryW(dll_w.as_ptr()) };
-    if h_mod.is_null() {
-        return Err("mmdevapi.dll unavailable".to_string());
-    }
-    let fn_ptr =
-        unsafe { GetProcAddress(h_mod, b"ActivateAudioInterfaceAsync\0".as_ptr()) };
-    if fn_ptr.is_null() {
-        return Err("ActivateAudioInterfaceAsync unavailable".to_string());
-    }
-    let activate_fn: ActivateAudioInterfaceAsyncFn = unsafe { std::mem::transmute(fn_ptr) };
+    let activate_fn = get_activate_audio_interface_async()?;
 
     let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
     if ev.is_null() {
@@ -1227,18 +1337,18 @@ fn open_win11_process_loopback_client(
     let handler_ptr = Box::into_raw(Box::new(ActivateHandler {
         lp_vtbl: &ACTIVATE_HANDLER_VTBL,
         ref_count: AtomicU32::new(1),
+        abandoned: AtomicBool::new(false),
         done_event: ev,
+        params: AudioClientActivationParams {
+            activation_type: 1, // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+            loopback_params: AudioClientProcessLoopbackParams {
+                target_process_id: target_pid,
+                process_loopback_mode: 0, // INCLUDE_TARGET_PROCESS_TREE
+            },
+        },
         hr_result: Mutex::new(-1),
         activated_client: Mutex::new(0),
     }));
-
-    let params = AudioClientActivationParams {
-        activation_type: 1, // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
-        loopback_params: AudioClientProcessLoopbackParams {
-            target_process_id: target_pid,
-            process_loopback_mode: 0, // INCLUDE_TARGET_PROCESS_TREE
-        },
-    };
 
     let pv = PropVariant {
         vt: VT_BLOB_VAL,
@@ -1246,7 +1356,7 @@ fn open_win11_process_loopback_client(
         w_reserved2: 0,
         w_reserved3: 0,
         data0: size_of::<AudioClientActivationParams>(),
-        data1: (&params as *const AudioClientActivationParams) as usize,
+        data1: unsafe { (&(*handler_ptr).params as *const AudioClientActivationParams) as usize },
     };
 
     let vad_w = to_wide_z(r"VAD\Process_Loopback");
@@ -1263,6 +1373,7 @@ fn open_win11_process_loopback_client(
 
     if hr < 0 {
         unsafe {
+            (*handler_ptr).abandoned.store(true, Ordering::SeqCst);
             handler_release(handler_ptr);
         }
         return Err(format!(
@@ -1273,11 +1384,23 @@ fn open_win11_process_loopback_client(
     let _op_guard = ComRef::from_raw(async_op);
 
     let wait_rc = unsafe { WaitForSingleObject(ev, 1_500) };
+    if wait_rc != 0 {
+        unsafe {
+            (*handler_ptr).abandoned.store(true, Ordering::SeqCst);
+            handler_release(handler_ptr);
+        }
+        return Err(format!("Process loopback activation timed out (wait={wait_rc})"));
+    }
+
     let client_usize = unsafe {
         (*handler_ptr)
             .activated_client
             .lock()
-            .map(|g| *g)
+            .map(|mut g| {
+                let ptr = *g;
+                *g = 0;
+                ptr
+            })
             .unwrap_or(0)
     };
     let act_hr = unsafe { (*handler_ptr).hr_result.lock().map(|g| *g).unwrap_or(-1) };
@@ -1285,16 +1408,14 @@ fn open_win11_process_loopback_client(
         handler_release(handler_ptr);
     }
 
-    if wait_rc != 0 || act_hr < 0 || client_usize == 0 {
+    let ac_opt = ComRef::from_raw(client_usize as *mut ComObj<IAudioClientVtbl>);
+    if act_hr < 0 || ac_opt.is_none() {
         return Err(format!(
-            "Process loopback activation incomplete (wait={wait_rc}, hr=0x{:08X})",
+            "Process loopback activation incomplete (hr=0x{:08X})",
             act_hr as u32
         ));
     }
-
-    let Some(ac) = ComRef::from_raw(client_usize as *mut ComObj<IAudioClientVtbl>) else {
-        return Err("Null process loopback IAudioClient".to_string());
-    };
+    let ac = ac_opt.unwrap();
 
     let fmt_bytes = build_pcm_float_stereo_48k_waveformat();
     let init_hr = unsafe {
@@ -1573,6 +1694,9 @@ impl AudioHapticsEngine {
         if self.running.load(Ordering::Relaxed) {
             return;
         }
+        if let Some(jh) = self.worker.take() {
+            let _ = jh.join();
+        }
         self.running.store(true, Ordering::SeqCst);
         let cfg = Arc::clone(&self.cfg);
         let pid = Arc::clone(&self.target_pid);
@@ -1641,7 +1765,11 @@ fn run_audio_haptics_loop(
         if !cfg.enabled && chirp_gen.is_none() {
             bt_l.store(0, Ordering::Relaxed);
             bt_r.store(0, Ordering::Relaxed);
-            thread::sleep(Duration::from_millis(40));
+            if chirp_req.load(Ordering::Relaxed) == 0 {
+                // FIX #51: Exit audio thread cleanly once a one-shot Speaker Chirp finishes.
+                running.store(false, Ordering::SeqCst);
+                break;
+            }
             continue;
         }
 
@@ -1741,10 +1869,20 @@ fn run_audio_haptics_loop(
                         ((*(*cap.as_ptr()).lp_vtbl).release_buffer)(cap.as_ptr(), frames_read);
                 }
             }
-        } else if let Some(cg) = chirp_gen.as_mut() {
-            for _ in 0..480 {
-                let t = cg.next_sample();
-                quad_staging.push([t, t, 0.0, 0.0]);
+        }
+
+        // FIX #51: Generate chirp frames even when PC audio is completely silent (0 WASAPI loopback packets).
+        if quad_staging.is_empty() {
+            if let Some(cg) = chirp_gen.as_mut() {
+                let sr = ds_out
+                    .as_ref()
+                    .map(|o| o.fmt.sample_rate_hz)
+                    .unwrap_or(48_000);
+                let chunk_frames = ((sr / 100).max(240)) as usize;
+                for _ in 0..chunk_frames {
+                    let t = cg.next_sample();
+                    quad_staging.push([t, t, 0.0, 0.0]);
+                }
             }
         }
 
@@ -1878,5 +2016,36 @@ mod tests {
 
         // Read-only mic mute check (succeeds if a mic exists, or returns descriptive Err on headless/no-mic rigs)
         let _ = get_windows_default_mic_mute();
+    }
+
+    #[test]
+    fn heap_activate_handler_survives_async_ref_after_caller_timeout() {
+        for _ in 0..50 {
+            let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+            assert!(!ev.is_null());
+            let ptr = Box::into_raw(Box::new(ActivateHandler {
+                lp_vtbl: &ACTIVATE_HANDLER_VTBL,
+                ref_count: AtomicU32::new(1),
+                abandoned: AtomicBool::new(false),
+                done_event: ev,
+                params: AudioClientActivationParams {
+                    activation_type: 1,
+                    loopback_params: AudioClientProcessLoopbackParams {
+                        target_process_id: 9999,
+                        process_loopback_mode: 0,
+                    },
+                },
+                hr_result: Mutex::new(-1),
+                activated_client: Mutex::new(0),
+            }));
+            unsafe {
+                // Simulate COM worker holding an extra AddRef while caller times out and releases first
+                assert_eq!(handler_add_ref(ptr), 2);
+                (*ptr).abandoned.store(true, Ordering::SeqCst);
+                assert_eq!(handler_release(ptr), 1);
+                assert_eq!((*ptr).params.loopback_params.target_process_id, 9999);
+                assert_eq!(handler_release(ptr), 0);
+            }
+        }
     }
 }

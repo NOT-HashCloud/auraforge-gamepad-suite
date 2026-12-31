@@ -266,7 +266,7 @@ pub fn render_workspace_ui(
             let slot_idx = active_slot.map(|s| s.slot_index).unwrap_or(0);
             let cur_prof_idx = active_slot
                 .map(|s| s.active_profile_idx)
-                .unwrap_or(0)
+                .unwrap_or(snap.standby_profile_idx)
                 .min(snap.profiles.len().saturating_sub(1));
 
             // Clean Top Workspace Header
@@ -1087,6 +1087,20 @@ fn render_audio_tab(
             if labeled_switch(ui, pal, "Enable Game Audio Haptics", &mut cfg.enabled) {
                 dirty = true;
             }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Audio Capture Source").size(12.0).color(pal.text_secondary));
+            if segmented_control(
+                ui,
+                pal,
+                &mut cfg.game_only_process_loopback,
+                &[
+                    ("Linked Game Only", true),
+                    ("Full PC System Audio", false),
+                ],
+            ) {
+                dirty = true;
+            }
+            ui.add_space(4.0);
             if labeled_switch(
                 ui,
                 pal,
@@ -1277,7 +1291,29 @@ fn render_diagnostics_tab(
                         });
                     }
                 } else {
-                    ui.label(RichText::new("Plug in a DualSense or DualShock 4 over wired USB-C to begin.").color(pal.text_secondary));
+                    ui.label(
+                        RichText::new(
+                            "Plug in a DualSense or DualShock 4 over wired USB-C to unlock live calibration commands.",
+                        )
+                        .color(pal.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(false, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for lbl in [
+                                "1. Arm USB Session",
+                                "2. Sample Center",
+                                "2b. Record Center",
+                                "3. Apply RAM Center",
+                                "4. Sweep Range",
+                                "5. Apply RAM Sandbox",
+                                "6. Verify Post-RAM Drift",
+                                "7. Commit Permanent NVS Flash (Safety-Locked)",
+                            ] {
+                                let _ = ui.button(lbl);
+                            }
+                        });
+                    });
                 }
             });
         }

@@ -33,7 +33,7 @@ use winit::window::{Window, WindowId};
 
 use crate::gui::{render_workspace_ui, AppUiState};
 use crate::icon::{build_tray_icon, build_winit_window_icon};
-use crate::theme::{apply_unslop_style, build_palette, install_fonts, UiThemeConfig};
+use crate::theme::{apply_unslop_style, build_palette, install_fonts, Palette, UiThemeConfig};
 
 #[link(name = "dwmapi")]
 extern "system" {
@@ -199,6 +199,7 @@ pub struct GuiWindowHost {
     pub egui_ctx: egui::Context,
     egui_winit: egui_winit::State,
     painter: Painter,
+    cached_pal: Palette,
 }
 
 impl GuiWindowHost {
@@ -278,7 +279,7 @@ impl GuiWindowHost {
         let painter = Painter::new(gl, "", None, false)
             .map_err(|e| format!("egui_glow Painter::new failed: {e}"))?;
         let _ = painter.max_texture_side();
-        apply_unslop_style(&egui_ctx, theme_cfg);
+        let cached_pal = apply_unslop_style(&egui_ctx, theme_cfg);
 
         Ok(Self {
             window,
@@ -287,6 +288,7 @@ impl GuiWindowHost {
             egui_ctx,
             egui_winit,
             painter,
+            cached_pal,
         })
     }
 
@@ -314,14 +316,15 @@ impl GuiWindowHost {
         let mut close_to_tray_clicked = false;
         let mut theme_changed = false;
 
+        let pal = self.cached_pal;
         let mut full_output = self.egui_ctx.run_ui(raw_input, |root_ui| {
-            let pal = apply_unslop_style(root_ui.ctx(), theme_cfg);
             let res = render_workspace_ui(root_ui, pal, &snap, supervisor, ui_state, theme_cfg);
             close_to_tray_clicked = res.close_to_tray_requested;
             theme_changed = res.theme_changed;
         });
 
         if theme_changed {
+            self.cached_pal = apply_unslop_style(&self.egui_ctx, theme_cfg);
             theme_cfg.save(&auraforge_engine::profiles::get_appdata_auraforge_dir());
             apply_win11_titlebar_style(&self.window, theme_cfg);
         }
@@ -372,9 +375,12 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gui.is_none() && !self.start_minimized_to_tray {
             if let Ok(host) = GuiWindowHost::create(event_loop, &self.theme_cfg) {
+                self.supervisor.set_ui_visible(true);
                 host.window.request_redraw();
                 self.gui = Some(host);
             }
+        } else if self.gui.is_none() {
+            self.supervisor.set_ui_visible(false);
         }
         self.start_minimized_to_tray = false;
     }
@@ -382,6 +388,7 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: TrayAction) {
         match event {
             TrayAction::OpenWindow => {
+                self.supervisor.set_ui_visible(true);
                 if self.gui.is_none() {
                     if let Ok(host) = GuiWindowHost::create(event_loop, &self.theme_cfg) {
                         host.window.request_redraw();
@@ -396,6 +403,7 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
                 }
             }
             TrayAction::QuitApp => {
+                self.supervisor.set_ui_visible(false);
                 self.gui = None;
                 self.supervisor.shutdown();
                 event_loop.exit();
@@ -428,19 +436,23 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
             }
             WindowEvent::CloseRequested => {
                 // Drop HWND & OpenGL context completely -> 0 MB VRAM while gaming in tray
+                self.supervisor.set_ui_visible(false);
                 self.gui = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
             WindowEvent::RedrawRequested => {
-                // FIX #33: Pause OpenGL redraws completely while minimized to the taskbar.
+                // FIX #33 & #54: Pause OpenGL redraws and 60 Hz UI snapshot clones while minimized.
                 if host.window.is_minimized() == Some(true) {
+                    self.supervisor.set_ui_visible(false);
                     event_loop.set_control_flow(ControlFlow::Wait);
                     return;
                 }
+                self.supervisor.set_ui_visible(true);
                 self.last_frame = Instant::now();
                 let close_tray =
                     host.render_frame(&self.supervisor, &mut self.ui_state, &mut self.theme_cfg);
                 if close_tray {
+                    self.supervisor.set_ui_visible(false);
                     self.gui = None;
                     event_loop.set_control_flow(ControlFlow::Wait);
                 } else {
