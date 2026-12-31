@@ -618,9 +618,10 @@ mod tests {
         assert!(dual_hint.contains("Both Enumerated"));
 
         assert!(compute_transport_hint(false, 1, BatteryState::Charging).is_empty());
+        // FIX #37: Use locally-administered test MAC instead of a real device address.
         assert_eq!(
-            format_mac_colon("14-3a-9a-ae-ad-a1").as_deref(),
-            Some("14:3A:9A:AE:AD:A1")
+            format_mac_colon("02-00-00-00-00-01").as_deref(),
+            Some("02:00:00:00:00:01")
         );
     }
 }

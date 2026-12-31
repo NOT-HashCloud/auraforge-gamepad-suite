@@ -67,6 +67,7 @@ pub struct AppUiState {
     pub shop_name: String,
     pub technician: String,
     pub ticket_id: String,
+    pub mask_qc_mac: bool,
     pub second_nvs_confirm: bool,
     pub nickname_drafts: std::collections::BTreeMap<String, String>,
 }
@@ -84,6 +85,7 @@ impl Default for AppUiState {
             shop_name: String::new(),
             technician: String::new(),
             ticket_id: String::new(),
+            mask_qc_mac: true,
             second_nvs_confirm: false,
             nickname_drafts: std::collections::BTreeMap::new(),
         }
@@ -1238,14 +1240,16 @@ fn render_diagnostics_tab(
                         s.stick_calibration_stage, s.recommended_deadzone_pct, s.status_message
                     ));
                     ui.add_space(10.0);
+                    // FIX #36 & #42: Add missing Record Center Sample step and safety-lock permanent NVS flash.
                     ui.horizontal_wrapped(|ui| {
                         for (lbl, act) in [
                             ("1. Arm USB Session", StickCalibCommand::StartUsbSession),
                             ("2. Sample Center", StickCalibCommand::BeginCenterSampling),
+                            ("2b. Record Center", StickCalibCommand::RecordCenterSample),
                             ("3. Apply RAM Center", StickCalibCommand::ApplyCenterToTempRam),
                             ("4. Sweep Range", StickCalibCommand::BeginRangeSampling),
                             ("5. Apply RAM Sandbox", StickCalibCommand::ApplyRangeToTempRam),
-                            ("6. Verify & Arm NVS", StickCalibCommand::ArmFirstNvsConfirmation),
+                            ("6. Verify Post-RAM Drift", StickCalibCommand::ArmFirstNvsConfirmation),
                             ("Abort", StickCalibCommand::AbortSession),
                         ] {
                             if ui.button(lbl).clicked() {
@@ -1260,11 +1264,11 @@ fn render_diagnostics_tab(
                     labeled_switch(
                         ui,
                         pal,
-                        "Confirm permanent NVS flash write (auto-blocked on DualSense Edge)",
+                        "Confirm permanent NVS flash write (safety-locked until USB report verification)",
                         &mut state.second_nvs_confirm,
                     );
                     ui.add_space(6.0);
-                    if danger_button(ui, pal, "7. Commit Permanent NVS Flash").clicked() {
+                    if danger_button(ui, pal, "7. Commit Permanent NVS Flash (Safety-Locked)").clicked() {
                         supervisor.send_command(EngineCommand::StepHardwareStickCalibration {
                             slot: s.slot_index,
                             action: StickCalibCommand::CommitPermanentNvs {
@@ -1295,10 +1299,18 @@ fn render_diagnostics_tab(
                     ui.text_edit_singleline(&mut state.ticket_id);
                 });
                 ui.add_space(10.0);
+                labeled_switch(
+                    ui,
+                    pal,
+                    "Mask hardware MAC / Serial on exported certificate files",
+                    &mut state.mask_qc_mac,
+                );
+                ui.add_space(6.0);
                 let slot_idx = slot.map(|s| s.slot_index).unwrap_or(0);
                 ui.horizontal_wrapped(|ui| {
                     if primary_button(ui, pal, "Export SVG HTML + JSON + TXT").clicked() {
-                        let out_dir = PathBuf::from(r"C:\Users\FK\Desktop\ControllerLab\controller_reports");
+                        let out_dir: PathBuf =
+                            auraforge_engine::qc_reports::default_qc_reports_dir();
                         supervisor.send_command(EngineCommand::ExportQcCertificate {
                             slot: slot_idx,
                             metadata: RepairShopMetadata {
@@ -1306,9 +1318,15 @@ fn render_diagnostics_tab(
                                 technician: state.technician.clone(),
                                 ticket_or_customer: state.ticket_id.clone(),
                                 notes: String::new(),
+                                mask_identifier: state.mask_qc_mac,
                             },
                             out_dir,
                         });
+                    }
+                    if ui.button("Open Reports Folder").clicked() {
+                        let out_dir = auraforge_engine::qc_reports::default_qc_reports_dir();
+                        let _ = std::fs::create_dir_all(&out_dir);
+                        let _ = std::process::Command::new("explorer").arg(&out_dir).spawn();
                     }
                     if ui.button("Capture Before-Repair Baseline").clicked() {
                         supervisor.send_command(EngineCommand::CaptureBeforeRepairBaseline { slot: slot_idx });

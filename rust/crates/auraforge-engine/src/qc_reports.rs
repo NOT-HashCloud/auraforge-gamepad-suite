@@ -6,12 +6,14 @@
 //!   host arrival jitter table, switch chatter matrix, and optional **Before / After Repair Delta**.
 //! - Exports matching `.html`, `.json`, and `.txt` certificates + `%APPDATA%\AURAForge\qc_history_v3.json`.
 
+use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::supervisor::{DiagnosticGrade, SlotSnapshot, StickRadarSnapshot};
@@ -44,12 +46,30 @@ impl OverallVerdict {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_mask_identifier() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepairShopMetadata {
     pub shop_name: String,
     pub technician: String,
     pub ticket_or_customer: String,
     pub notes: String,
+    #[serde(default = "default_mask_identifier")]
+    pub mask_identifier: bool,
+}
+
+impl Default for RepairShopMetadata {
+    fn default() -> Self {
+        Self {
+            shop_name: String::new(),
+            technician: String::new(),
+            ticket_or_customer: String::new(),
+            notes: String::new(),
+            mask_identifier: true,
+        }
+    }
 }
 
 /// Optional Before-vs-After repair comparison (e.g. Stock Potentiometer Drift -> Hall Effect / TMR Install).
@@ -649,7 +669,7 @@ pub fn render_qc_html(cert: &QcCertificate) -> String {
         model = escape_html(&s.model_name),
         board = escape_html(&s.board_revision),
         fw = escape_html(&s.firmware_str),
-        mac = escape_html(&s.mac_address),
+        mac = escape_html(&display_cert_identifier(&s.mac_address, cert.metadata.mask_identifier)),
         bus = bus_str,
         bat = s.battery_pct,
         hz = s.polling.avg_hz,
@@ -685,7 +705,10 @@ pub fn render_qc_txt(cert: &QcCertificate) -> String {
     let _ = writeln!(
         out,
         "Hardware  : {} | Board={} | FW={} | MAC={}",
-        s.model_name, s.board_revision, s.firmware_str, s.mac_address
+        s.model_name,
+        s.board_revision,
+        s.firmware_str,
+        display_cert_identifier(&s.mac_address, cert.metadata.mask_identifier)
     );
     let _ = writeln!(
         out,
@@ -725,6 +748,86 @@ pub fn render_qc_txt(cert: &QcCertificate) -> String {
     out
 }
 
+/// Default user-accessible QC report folder (`%USERPROFILE%\Documents\AURAForge\QC_Reports`).
+pub fn default_qc_reports_dir() -> PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let docs = PathBuf::from(profile).join("Documents");
+        if docs.exists() {
+            return docs.join("AURAForge").join("QC_Reports");
+        }
+    }
+    crate::profiles::get_appdata_auraforge_dir().join("QC_Reports")
+}
+
+/// Masks middle octets/characters of a hardware MAC or serial unless masking is turned off.
+pub fn display_cert_identifier(raw: &str, mask: bool) -> String {
+    let trimmed = raw.trim();
+    if !mask
+        || trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Unavailable")
+        || trimmed.eq_ignore_ascii_case("Untested")
+        || trimmed.eq_ignore_ascii_case("OFFLINE-BENCH")
+    {
+        return trimmed.to_string();
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 6 && parts.iter().all(|p| p.len() == 2) {
+        return format!("{}:{}:**:**:{}:{}", parts[0], parts[1], parts[4], parts[5]);
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        return "****".to_string();
+    }
+    let prefix: String = chars[..2].iter().collect();
+    let suffix: String = chars[chars.len() - 2..].iter().collect();
+    format!("{prefix}****{suffix}")
+}
+
+/// Writes JSON atomically via `.tmp` rename after backing up any valid existing file to `.bak`.
+pub fn atomic_write_str_with_backup(path: &Path, json_text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    if path.exists() {
+        if let Ok(existing) = fs::read_to_string(path) {
+            if serde_json::from_str::<serde_json::Value>(&existing).is_ok() {
+                let bak = PathBuf::from(format!("{}.bak", path.display()));
+                let _ = fs::write(bak, existing);
+            }
+        }
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    fs::write(&tmp, json_text)
+        .map_err(|e| format!("Failed writing temp file {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("Failed committing {}: {e}", path.display()))
+}
+
+/// Reads JSON from `path`; if corrupted, preserves the damaged file as `.corrupt` and falls back to `.bak`.
+pub fn read_json_with_backup<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let bak = PathBuf::from(format!("{}.bak", path.display()));
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
+            return Some(parsed);
+        }
+        let corrupt = PathBuf::from(format!("{}.corrupt", path.display()));
+        let _ = fs::write(corrupt, raw);
+    }
+    fs::read_to_string(bak)
+        .ok()
+        .and_then(|s| serde_json::from_str::<T>(&s).ok())
+}
+
+pub fn load_before_repair_baselines(appdata_dir: &Path) -> BTreeMap<String, QcCertificate> {
+    read_json_with_backup(&appdata_dir.join("qc_baselines_v3.json")).unwrap_or_default()
+}
+
+pub fn save_before_repair_baselines(appdata_dir: &Path, map: &BTreeMap<String, QcCertificate>) {
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let _ = atomic_write_str_with_backup(&appdata_dir.join("qc_baselines_v3.json"), &json);
+    }
+}
+
 /// Exports `.html`, `.json`, and `.txt` QC Certificate files into `out_dir`.
 pub fn export_qc_bundle(cert: &QcCertificate, out_dir: &Path) -> Result<QcExportPaths, String> {
     fs::create_dir_all(out_dir)
@@ -736,7 +839,13 @@ pub fn export_qc_bundle(cert: &QcCertificate, out_dir: &Path) -> Result<QcExport
     let txt_path = out_dir.join(format!("{stem}.txt"));
 
     let html = render_qc_html(cert);
-    let json = serde_json::to_string_pretty(cert)
+    let mut exported_cert = cert.clone();
+    if exported_cert.metadata.mask_identifier {
+        exported_cert.slot.mac_address =
+            display_cert_identifier(&exported_cert.slot.mac_address, true);
+        exported_cert.slot.id_key = display_cert_identifier(&exported_cert.slot.id_key, true);
+    }
+    let json = serde_json::to_string_pretty(&exported_cert)
         .map_err(|e| format!("Failed to serialize QC JSON: {e}"))?;
     let txt = render_qc_txt(cert);
 
@@ -752,19 +861,15 @@ pub fn export_qc_bundle(cert: &QcCertificate, out_dir: &Path) -> Result<QcExport
 }
 
 pub fn append_qc_history(appdata_dir: &Path, cert: &QcCertificate) {
-    let _ = fs::create_dir_all(appdata_dir);
     let path = appdata_dir.join("qc_history_v3.json");
-    let mut history: Vec<QcCertificate> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut history: Vec<QcCertificate> = read_json_with_backup(&path).unwrap_or_default();
     history.push(cert.clone());
     if history.len() > 100 {
         let drop_n = history.len() - 100;
         history.drain(0..drop_n);
     }
     if let Ok(json) = serde_json::to_string_pretty(&history) {
-        let _ = fs::write(path, json);
+        let _ = atomic_write_str_with_backup(&path, &json);
     }
 }
 
@@ -776,9 +881,10 @@ mod tests {
     fn untested_placeholder_certificate_never_claims_pass_and_exports_svg_html() {
         let cert = QcCertificate::build_untested_placeholder(RepairShopMetadata {
             shop_name: "AURAForge Repair Lab".to_string(),
-            technician: "FK".to_string(),
+            technician: "Tech-01".to_string(),
             ticket_or_customer: "TKT-101".to_string(),
             notes: "Pre-bench check".to_string(),
+            mask_identifier: true,
         });
         assert_eq!(cert.overall_verdict, OverallVerdict::Incomplete);
 
@@ -794,6 +900,50 @@ mod tests {
         assert!(html.contains("INCOMPLETE (UNTESTED)"));
         assert!(paths.json_path.exists());
         assert!(paths.txt_path.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mac_masking_per_id_baselines_and_corrupt_history_backup_recovery_work() {
+        assert_eq!(
+            display_cert_identifier("02:00:11:22:33:01", true),
+            "02:00:**:**:33:01"
+        );
+        assert_eq!(
+            display_cert_identifier("02:00:11:22:33:01", false),
+            "02:00:11:22:33:01"
+        );
+
+        let tmp = std::env::temp_dir().join("auraforge_qc_backup_recovery_test");
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut c1 = QcCertificate::build_untested_placeholder(RepairShopMetadata::default());
+        c1.slot.id_key = "02:00:00:00:00:01".to_string();
+        c1.slot.mac_address = "02:00:00:00:00:01".to_string();
+        append_qc_history(&tmp, &c1);
+
+        let mut c2 = c1.clone();
+        c2.certificate_id = "AF-SECOND".to_string();
+        append_qc_history(&tmp, &c2);
+
+        // Corrupt primary qc_history_v3.json and verify append_qc_history recovers from .bak
+        let hist_path = tmp.join("qc_history_v3.json");
+        fs::write(&hist_path, "{broken json").unwrap();
+        let mut c3 = c1.clone();
+        c3.certificate_id = "AF-THIRD".to_string();
+        append_qc_history(&tmp, &c3);
+
+        let recovered: Vec<QcCertificate> = read_json_with_backup(&hist_path).unwrap();
+        assert!(recovered.len() >= 2);
+        assert!(tmp.join("qc_history_v3.json.corrupt").exists());
+
+        let mut baselines = BTreeMap::new();
+        baselines.insert(c1.slot.id_key.clone(), c1.clone());
+        save_before_repair_baselines(&tmp, &baselines);
+        let loaded = load_before_repair_baselines(&tmp);
+        assert!(loaded.contains_key("02:00:00:00:00:01"));
+        assert!(!loaded.contains_key("02:00:00:00:00:02"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

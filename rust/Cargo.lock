@@ -160,7 +160,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auraforge-app"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "auraforge-audio",
  "auraforge-drivers",
@@ -182,14 +182,14 @@ dependencies = [
 
 [[package]]
 name = "auraforge-audio"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "auraforge-cli"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "auraforge-drivers",
  "auraforge-engine",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "auraforge-drivers"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "auraforge-protocol",
  "hidapi",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "auraforge-engine"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "arc-swap",
  "auraforge-audio",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "auraforge-protocol"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "crc32fast",
  "serde",

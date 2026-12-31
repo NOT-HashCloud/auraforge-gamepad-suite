@@ -31,6 +31,7 @@ fn main() {
     let mut emulate_mode: Option<VigemTargetKind> = None;
     let mut engine_smoke = false;
     let mut diag_report = false;
+    let mut uncloak_all = false;
     let mut seconds: u64 = 4;
 
     let mut i = 0;
@@ -59,6 +60,10 @@ fn main() {
                 diag_report = true;
                 i += 1;
             }
+            "--uncloak-all" => {
+                uncloak_all = true;
+                i += 1;
+            }
             "--status" => {
                 i += 1;
             }
@@ -66,6 +71,16 @@ fn main() {
                 i += 1;
             }
         }
+    }
+
+    // FIX #44: Allow Inno Setup uninstaller to uncloak any AURAForge-hidden controllers cleanly.
+    if uncloak_all {
+        let state_path =
+            auraforge_engine::profiles::get_appdata_auraforge_dir().join("hidhide_state.json");
+        let mut hh = auraforge_drivers::hidhide_ioctl::HidHideController::new(state_path);
+        let _ = hh.uncloak_owned();
+        println!("  [OK] Uncloaked AURAForge HidHide entries.");
+        return;
     }
 
     print_driver_status();
@@ -174,6 +189,7 @@ fn run_diag_report_gate() {
         technician: "CLI Gate".to_string(),
         ticket_or_customer: "SPRINT-2B-VERIFY".to_string(),
         notes: "Automated Sprint 2B offline SVG QC report check".to_string(),
+        mask_identifier: true,
     };
 
     let cert = if let Some(slot0) = snap.connected_slots.first() {

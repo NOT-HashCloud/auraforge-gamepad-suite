@@ -14,6 +14,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\auraforge-app.exe
+AppMutex=Local\AURAForge_SingleInstance_v3
+CloseApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -27,7 +29,6 @@ Source: "rust\target\release\auraforge-app.exe"; DestDir: "{app}"; Flags: ignore
 Source: "rust\target\release\auraforge-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "drivers\*"; DestDir: "{app}\drivers"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-Source: "HANDOFF_v3_0_RUST.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\AURAForge Gamepad Suite"; Filename: "{app}\auraforge-app.exe"
@@ -39,3 +40,6 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\auraforge-app.exe"; Description: "Launch AURAForge Gamepad Suite"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\auraforge-cli.exe"; Parameters: "--uncloak-all"; Flags: runhidden; RunOnceId: "UncloakHidHide"

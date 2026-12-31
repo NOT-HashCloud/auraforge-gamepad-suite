@@ -16,12 +16,19 @@ use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{Surface, WindowSurface};
 use glutin_winit::DisplayBuilder;
+use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray_icon::{
+    MouseButton as TrayMouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use crate::gui::{render_workspace_ui, AppUiState};
@@ -36,6 +43,116 @@ extern "system" {
         pv_attribute: *const c_void,
         cb_attribute: u32,
     ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn CreateEventW(
+        lp_event_attributes: *const c_void,
+        b_manual_reset: i32,
+        b_initial_state: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn OpenEventW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16)
+        -> *mut c_void;
+    fn SetEvent(h_event: *mut c_void) -> i32;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
+}
+
+const ERROR_ALREADY_EXISTS_CODE: u32 = 183;
+const EVENT_MODIFY_STATE_ACCESS: u32 = 0x0002;
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// FIX #22: Single-instance mutex & wake event so a 2nd launch opens the running tray app
+// instead of touching hidhide_state.json or uncloaking active controllers.
+struct SingleInstanceGuard {
+    mutex_handle: *mut c_void,
+    wake_event: *mut c_void,
+    running: Arc<AtomicBool>,
+    listener: Option<JoinHandle<()>>,
+}
+
+impl SingleInstanceGuard {
+    fn acquire_or_wake_existing() -> Option<Self> {
+        let mutex_name = wide_z("Local\\AURAForge_SingleInstance_v3");
+        let wake_name = wide_z("Local\\AURAForge_WakeEvent_v3");
+        let h_mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+        if h_mutex.is_null() {
+            return None;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ALREADY_EXISTS_CODE {
+            let h_wake =
+                unsafe { OpenEventW(EVENT_MODIFY_STATE_ACCESS, 0, wake_name.as_ptr()) };
+            if !h_wake.is_null() {
+                unsafe {
+                    let _ = SetEvent(h_wake);
+                    let _ = CloseHandle(h_wake);
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(h_mutex);
+            }
+            return None;
+        }
+
+        let h_wake = unsafe { CreateEventW(null(), 0, 0, wake_name.as_ptr()) };
+        Some(Self {
+            mutex_handle: h_mutex,
+            wake_event: h_wake,
+            running: Arc::new(AtomicBool::new(true)),
+            listener: None,
+        })
+    }
+
+    fn start_wake_listener(&mut self, proxy: EventLoopProxy<TrayAction>) {
+        if self.wake_event.is_null() {
+            return;
+        }
+        let wake_addr = self.wake_event as usize;
+        let run_flag = Arc::clone(&self.running);
+        self.listener = Some(thread::spawn(move || {
+            let h = wake_addr as *mut c_void;
+            while run_flag.load(Ordering::Relaxed) {
+                let rc = unsafe { WaitForSingleObject(h, 250) };
+                if rc == 0 && run_flag.load(Ordering::Relaxed) {
+                    let _ = proxy.send_event(TrayAction::OpenWindow);
+                }
+            }
+        }));
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if !self.wake_event.is_null() {
+            unsafe {
+                let _ = SetEvent(self.wake_event);
+            }
+        }
+        if let Some(jh) = self.listener.take() {
+            let _ = jh.join();
+        }
+        unsafe {
+            if !self.wake_event.is_null() {
+                let _ = CloseHandle(self.wake_event);
+            }
+            if !self.mutex_handle.is_null() {
+                let _ = CloseHandle(self.mutex_handle);
+            }
+        }
+    }
 }
 
 fn apply_win11_titlebar_style(window: &Window, theme_cfg: &UiThemeConfig) {
@@ -271,7 +388,11 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
                         self.gui = Some(host);
                     }
                 } else if let Some(host) = self.gui.as_ref() {
+                    // FIX #33: Restore minimized window when opened from tray or 2nd launch.
+                    host.window.set_minimized(false);
+                    host.window.set_visible(true);
                     host.window.focus_window();
+                    host.window.request_redraw();
                 }
             }
             TrayAction::QuitApp => {
@@ -311,6 +432,11 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
             WindowEvent::RedrawRequested => {
+                // FIX #33: Pause OpenGL redraws completely while minimized to the taskbar.
+                if host.window.is_minimized() == Some(true) {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                    return;
+                }
                 self.last_frame = Instant::now();
                 let close_tray =
                     host.render_frame(&self.supervisor, &mut self.ui_state, &mut self.theme_cfg);
@@ -329,6 +455,10 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(host) = self.gui.as_ref() {
+            if host.window.is_minimized() == Some(true) {
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
             let now = Instant::now();
             if now.duration_since(self.last_frame) >= Duration::from_millis(16) {
                 host.window.request_redraw();
@@ -343,6 +473,11 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
 }
 
 pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
+    // FIX #22: Acquire single-instance lock BEFORE starting EngineSupervisor / HidHide.
+    let Some(mut instance_guard) = SingleInstanceGuard::acquire_or_wake_existing() else {
+        return Ok(());
+    };
+
     let appdata_dir = auraforge_engine::profiles::get_appdata_auraforge_dir();
     let theme_cfg = UiThemeConfig::load(&appdata_dir);
 
@@ -355,6 +490,7 @@ pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
         ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))
     });
     let proxy = event_loop.create_proxy();
+    instance_guard.start_wake_listener(proxy.clone());
 
     let menu = Menu::new();
     let open_item = MenuItem::new("Open AURAForge", true, None);
@@ -364,17 +500,36 @@ pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
     let _ = menu.append(&open_item);
     let _ = menu.append(&quit_item);
 
+    let proxy_menu = proxy.clone();
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         if ev.id == open_id {
-            let _ = proxy.send_event(TrayAction::OpenWindow);
+            let _ = proxy_menu.send_event(TrayAction::OpenWindow);
         } else if ev.id == quit_id {
-            let _ = proxy.send_event(TrayAction::QuitApp);
+            let _ = proxy_menu.send_event(TrayAction::QuitApp);
         }
+    }));
+
+    // FIX #53: Left-click or double-click on tray icon immediately opens/restores AURAForge;
+    // right-click opens the context menu.
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| match ev {
+        TrayIconEvent::Click {
+            button: TrayMouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+        | TrayIconEvent::DoubleClick {
+            button: TrayMouseButton::Left,
+            ..
+        } => {
+            let _ = proxy.send_event(TrayAction::OpenWindow);
+        }
+        _ => {}
     }));
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("AURAForge v3.0")
+        .with_menu_on_left_click(false)
+        .with_tooltip("AURAForge v3.0 (Left-click to Open, Right-click for Menu)")
         .with_icon(build_tray_icon())
         .build()
         .ok();

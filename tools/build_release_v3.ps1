@@ -1,5 +1,5 @@
 $ErrorActionPreference = "Stop" ;
-$RepoRoot = "C:\Users\FK\Desktop\ControllerLab" ;
+$RepoRoot = Split-Path -Parent ($PSScriptRoot) ;
 $RustDir  = Join-Path ($RepoRoot) "rust" ;
 
 Write-Host "=== AURAForge v3.0 Release LTO Build & Installer ===" ;

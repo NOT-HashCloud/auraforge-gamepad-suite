@@ -51,7 +51,9 @@ use crate::profiles::{
     LightbarMode, PhysicalButton,
 };
 use crate::qc_reports::{
-    append_qc_history, export_qc_bundle, QcCertificate, RepairShopMetadata,
+    append_qc_history, atomic_write_str_with_backup, export_qc_bundle,
+    load_before_repair_baselines, read_json_with_backup, save_before_repair_baselines,
+    QcCertificate, RepairShopMetadata,
 };
 
 pub const MAX_CONTROLLER_SLOTS: usize = 4;
@@ -453,6 +455,7 @@ struct ActiveSlot {
     last_usb_upgrade_probe: Instant,
     calibrating_until_sec: Option<f64>,
     calibrated_once: bool,
+    calibrated_since_ram_write: bool,
     axes: [AxisTracker; 6],
     left_circ: CircularityTracker,
     right_circ: CircularityTracker,
@@ -521,6 +524,7 @@ impl ActiveSlot {
             last_usb_upgrade_probe: now,
             calibrating_until_sec: None,
             calibrated_once: false,
+            calibrated_since_ram_write: false,
             axes: [
                 AxisTracker::new("LX", false),
                 AxisTracker::new("LY", false),
@@ -557,6 +561,7 @@ impl ActiveSlot {
     fn reset_diagnostics(&mut self) {
         self.calibrating_until_sec = None;
         self.calibrated_once = false;
+        self.calibrated_since_ram_write = false;
         for ax in &mut self.axes {
             *ax = AxisTracker::new(ax.label, ax.is_trigger);
         }
@@ -776,6 +781,19 @@ impl ActiveSlot {
     fn finish_hands_off_calibration(&mut self) {
         self.calibrating_until_sec = None;
         self.calibrated_once = true;
+        if self
+            .calib_session
+            .as_ref()
+            .map(|s| {
+                matches!(
+                    s.stage,
+                    CalibrationStage::CenterWrittenToRam | CalibrationStage::RamSandboxActive
+                )
+            })
+            .unwrap_or(false)
+        {
+            self.calibrated_since_ram_write = true;
+        }
         for ax in &mut self.axes {
             if !ax.calib_samples.is_empty() {
                 let sum: f64 = ax.calib_samples.iter().sum();
@@ -1350,7 +1368,8 @@ fn run_supervisor_worker(
     let chatter_cfg = ChatterConfig::default();
     let mut foreground_exe = String::new();
     let mut foreground_pid: u32 = 0;
-    let mut before_repair_baseline: Option<QcCertificate> = None;
+    // FIX #43: Persist Before-Repair baselines on disk keyed by controller id_key.
+    let mut before_repair_baselines = load_before_repair_baselines(&appdata_dir);
     let mut last_exported_qc_html: Option<String> = None;
     let mut last_system_notice = String::new();
 
@@ -1658,13 +1677,18 @@ fn run_supervisor_worker(
                 EngineCommand::CaptureBeforeRepairBaseline { slot } => {
                     if let Some(s) = slots.iter().find(|s| s.slot_index == slot) {
                         let snap = s.build_snapshot(&profiles, now_sec);
-                        before_repair_baseline = Some(QcCertificate::from_slot(
-                            snap,
-                            RepairShopMetadata::default(),
-                            None,
-                        ));
+                        let cert =
+                            QcCertificate::from_slot(snap, RepairShopMetadata::default(), None);
+                        before_repair_baselines.insert(s.id_key.clone(), cert);
+                        save_before_repair_baselines(&appdata_dir, &before_repair_baselines);
+                        last_system_notice = format!(
+                            "Saved 'Before Repair' baseline on disk for '{}'",
+                            s.display_name
+                        );
+                    } else {
                         last_system_notice =
-                            "Captured 'Before Repair' baseline for Hall/TMR comparison".to_string();
+                            "Connect a controller before capturing a Before-Repair baseline"
+                                .to_string();
                     }
                 }
                 EngineCommand::ExportQcCertificate {
@@ -1674,7 +1698,8 @@ fn run_supervisor_worker(
                 } => {
                     let cert = if let Some(s) = slots.iter().find(|s| s.slot_index == slot) {
                         let snap = s.build_snapshot(&profiles, now_sec);
-                        QcCertificate::from_slot(snap, metadata, before_repair_baseline.as_ref())
+                        let prev_base = before_repair_baselines.get(&s.id_key);
+                        QcCertificate::from_slot(snap, metadata, prev_base)
                     } else {
                         QcCertificate::build_untested_placeholder(metadata)
                     };
@@ -1729,7 +1754,11 @@ fn run_supervisor_worker(
                     audio_doctor: &audio_doctor,
                     mic_level,
                     windows_mic_muted,
-                    has_before_repair_baseline: before_repair_baseline.is_some(),
+                    has_before_repair_baseline: active_slot_has_baseline(
+                        &slots,
+                        active_slot_idx,
+                        &before_repair_baselines,
+                    ),
                     last_exported_qc_html: &last_exported_qc_html,
                     last_system_notice: &last_system_notice,
                 },
@@ -1876,7 +1905,11 @@ fn run_supervisor_worker(
                     audio_doctor: &audio_doctor,
                     mic_level,
                     windows_mic_muted,
-                    has_before_repair_baseline: before_repair_baseline.is_some(),
+                    has_before_repair_baseline: active_slot_has_baseline(
+                        &slots,
+                        active_slot_idx,
+                        &before_repair_baselines,
+                    ),
                     last_exported_qc_html: &last_exported_qc_html,
                     last_system_notice: &last_system_notice,
                 },
@@ -2063,6 +2096,7 @@ fn handle_stick_calibration_step(slot: &mut ActiveSlot, cmd: StickCalibCommand) 
             match StickCalibrationSession::new_usb_checked(slot.pid, slot.is_bluetooth) {
                 Ok(sess) => {
                     slot.calib_session = Some(sess);
+                    slot.calibrated_since_ram_write = false;
                     slot.status_message =
                         "Safe Sandbox Stick Calibration armed (Temporary RAM first)".to_string();
                 }
@@ -2074,6 +2108,7 @@ fn handle_stick_calibration_step(slot: &mut ActiveSlot, cmd: StickCalibCommand) 
         StickCalibCommand::AbortSession => {
             if let Some(sess) = &mut slot.calib_session {
                 sess.abort_or_disconnect();
+                slot.calibrated_since_ram_write = false;
                 slot.status_message = if sess.needs_power_cycle {
                     "Aborted mid-sampling: unplug and reconnect USB cable to reset sticks"
                         .to_string()
@@ -2082,13 +2117,55 @@ fn handle_stick_calibration_step(slot: &mut ActiveSlot, cmd: StickCalibCommand) 
                 };
             }
         }
+        StickCalibCommand::CommitPermanentNvs {
+            second_confirm_checked,
+        } => {
+            // FIX #42: Keep permanent NVS flash writes safety-locked until exact padded report lengths
+            // and 0x81/0x83 status checks are hardware-verified on USB.
+            if !second_confirm_checked {
+                slot.status_message =
+                    "Confirmation switch is off; permanent NVS flash was not touched.".to_string();
+            } else {
+                slot.status_message =
+                    "Permanent NVS flash write is safety-locked (#42); Temporary RAM calibration remains active until USB unplug."
+                        .to_string();
+            }
+        }
         other => {
+            let is_post_ram_calibrated = slot.calibrated_once && slot.calibrated_since_ram_write;
+            let l_summary = slot.left_circ.summary();
+            let r_summary = slot.right_circ.summary();
             let max_drift = slot.axes[0..4]
                 .iter()
                 .map(|a| a.drift_pct())
                 .fold(0.0f64, f64::max);
-            let l_err = slot.left_circ.summary().1.unwrap_or(99.0) as f64;
-            let r_err = slot.right_circ.summary().1.unwrap_or(99.0) as f64;
+            let l_err = l_summary.1.unwrap_or(99.0) as f64;
+            let r_err = r_summary.1.unwrap_or(99.0) as f64;
+
+            if matches!(
+                other,
+                StickCalibCommand::BeginCenterSampling
+                    | StickCalibCommand::ApplyCenterToTempRam
+                    | StickCalibCommand::BeginRangeSampling
+                    | StickCalibCommand::ApplyRangeToTempRam
+            ) {
+                slot.calibrated_since_ram_write = false;
+            }
+
+            if other == StickCalibCommand::ArmFirstNvsConfirmation {
+                if !is_post_ram_calibrated {
+                    slot.status_message =
+                        "Run the 3.0s Hands-Off Check after applying RAM calibration before verifying."
+                            .to_string();
+                    return;
+                }
+                if l_summary.0 < 24 || r_summary.0 < 24 {
+                    slot.status_message =
+                        "Sweep both sticks 360 deg (>= 24/36 sectors) after RAM calibration before verifying."
+                            .to_string();
+                    return;
+                }
+            }
 
             let Some(sess) = slot.calib_session.as_mut() else {
                 slot.status_message = "Start USB calibration session first".to_string();
@@ -2103,16 +2180,13 @@ fn handle_stick_calibration_step(slot: &mut ActiveSlot, cmd: StickCalibCommand) 
                 StickCalibCommand::ApplyCenterToTempRam => sess.apply_center_to_temp_ram(),
                 StickCalibCommand::BeginRangeSampling => sess.begin_range_sampling(),
                 StickCalibCommand::ApplyRangeToTempRam => sess.apply_range_to_temp_ram(),
-                StickCalibCommand::ArmFirstNvsConfirmation => {
-                    let _ = sess.verify_ram_sandbox_metrics(max_drift, l_err, r_err);
-                    sess.arm_first_nvs_confirmation().map(|()| Vec::new())
-                }
-                StickCalibCommand::CommitPermanentNvs {
-                    second_confirm_checked,
-                } => sess.build_permanent_nvs_commit(second_confirm_checked),
-                StickCalibCommand::StartUsbSession | StickCalibCommand::AbortSession => {
-                    Ok(Vec::new())
-                }
+                StickCalibCommand::ArmFirstNvsConfirmation => sess
+                    .verify_ram_sandbox_metrics(max_drift, l_err, r_err)
+                    .and_then(|()| sess.arm_first_nvs_confirmation())
+                    .map(|()| Vec::new()),
+                StickCalibCommand::StartUsbSession
+                | StickCalibCommand::AbortSession
+                | StickCalibCommand::CommitPermanentNvs { .. } => Ok(Vec::new()),
             };
 
             match ops_res {
@@ -2180,14 +2254,25 @@ fn compute_polling_summary(
     }
 }
 
+fn active_slot_has_baseline(
+    slots: &[ActiveSlot],
+    active_slot_idx: usize,
+    baselines: &BTreeMap<String, QcCertificate>,
+) -> bool {
+    if slots.is_empty() {
+        return !baselines.is_empty();
+    }
+    slots
+        .iter()
+        .find(|s| s.slot_index == active_slot_idx)
+        .or_else(|| slots.first())
+        .map(|s| baselines.contains_key(&s.id_key))
+        .unwrap_or(false)
+}
+
 fn load_known_controllers(appdata_dir: &Path) -> BTreeMap<String, KnownControllerRecord> {
     let p = appdata_dir.join("known_controllers.json");
-    let Ok(raw) = fs::read_to_string(p) else {
-        return BTreeMap::new();
-    };
-    let Ok(list) = serde_json::from_str::<Vec<KnownControllerRecord>>(&raw) else {
-        return BTreeMap::new();
-    };
+    let list: Vec<KnownControllerRecord> = read_json_with_backup(&p).unwrap_or_default();
     list.into_iter().map(|r| (r.id_key.clone(), r)).collect()
 }
 
@@ -2195,7 +2280,7 @@ fn save_known_controllers(appdata_dir: &Path, map: &BTreeMap<String, KnownContro
     let _ = fs::create_dir_all(appdata_dir);
     let list: Vec<&KnownControllerRecord> = map.values().collect();
     if let Ok(txt) = serde_json::to_string_pretty(&list) {
-        let _ = fs::write(appdata_dir.join("known_controllers.json"), txt);
+        let _ = atomic_write_str_with_backup(&appdata_dir.join("known_controllers.json"), &txt);
     }
 }
 
@@ -2231,13 +2316,13 @@ mod tests {
         let profiles = crate::profiles::build_builtin_v3_profiles();
         let mut slot = ActiveSlot::new_synthetic_or_hw(
             0,
-            "14:3A:9A:AE:AD:A1".to_string(),
+            "02:00:00:00:00:01".to_string(),
             None,
             DUALSENSE_PID,
             "Sony DualSense".to_string(),
             "My BDM-050".to_string(),
             true,
-            "14:3A:9A:AE:AD:A1".to_string(),
+            "02:00:00:00:00:01".to_string(),
             "BDM-050".to_string(),
             "0x0110002A".to_string(),
             0,
@@ -2352,9 +2437,10 @@ mod tests {
             slot: 0,
             metadata: RepairShopMetadata {
                 shop_name: "AURAForge Unit Lab".to_string(),
-                technician: "FK".to_string(),
+                technician: "Tech-01".to_string(),
                 ticket_or_customer: "SPRINT-2B".to_string(),
                 notes: String::new(),
+                mask_identifier: true,
             },
             out_dir: qc_dir,
         });

@@ -326,4 +326,4 @@ pub fn segmented_control<T: Copy + PartialEq>(
             });
         });
     changed
-}
+}	
