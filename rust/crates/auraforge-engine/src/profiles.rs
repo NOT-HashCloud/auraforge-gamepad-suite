@@ -269,6 +269,7 @@ pub enum LightbarMode {
     BatteryGradient,
     ProfileBlue,
     RainbowCycle,
+    Ds4GamePassthrough,
     Off,
 }
 

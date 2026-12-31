@@ -32,7 +32,8 @@ use crate::theme::{
 };
 use crate::widgets::{
     danger_button, draw_sidebar_brand, labeled_switch, metric_tile, nav_rail_button,
-    primary_button, section_header, segmented_control, status_pill, NavIcon,
+    primary_button, section_header, section_header_with_actions, segmented_control, status_pill,
+    NavIcon,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -788,21 +789,36 @@ fn render_remapper_tab(
             Some(b) => format!("{}  •  {}", human_target_label(&b.target), human_modifier_label(&b.modifier)),
         };
 
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(format!("Selected Input: {}", state.selected_remap_btn.id_str()))
-                        .strong()
-                        .size(16.0)
-                        .color(pal.text_primary),
-                );
-                ui.label(RichText::new(cur_desc).size(12.5).color(pal.accent));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.horizontal_top(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if cur_bind.is_some() && ui.button("Reset to 1:1 Default").clicked() {
                     prof.set_binding(state.selected_remap_btn, None);
                     dirty = true;
                 }
+                let rem_w = ui.available_rect_before_wrap().width().max(160.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(rem_w, 36.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(rem_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Selected Input: {}",
+                                    state.selected_remap_btn.id_str()
+                                ))
+                                .strong()
+                                .size(16.0)
+                                .color(pal.text_primary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(cur_desc).size(12.5).color(pal.accent))
+                                .wrap(),
+                        );
+                    },
+                );
             });
         });
 
@@ -992,6 +1008,7 @@ fn render_triggers_tab(
                 ("Battery Health", LightbarMode::BatteryGradient),
                 ("Cobalt Blue", LightbarMode::ProfileBlue),
                 ("Rainbow", LightbarMode::RainbowCycle),
+                ("DS4 Game", LightbarMode::Ds4GamePassthrough),
                 ("Off", LightbarMode::Off),
             ],
         ) {
@@ -1047,22 +1064,21 @@ fn render_audio_tab(
     supervisor: &auraforge_engine::EngineSupervisor,
 ) {
     card_frame(pal).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            section_header(
-                ui,
-                pal,
-                "USB Audio Topology Doctor",
-                "Detects 2-channel Stereo collapse & restores PC speakers when DualSense hijacks default audio.",
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        section_header_with_actions(
+            ui,
+            pal,
+            "USB Audio Topology Doctor",
+            "Detects 2-channel Stereo collapse & restores PC speakers when DualSense hijacks default audio.",
+            560.0,
+            |ui| {
                 if primary_button(ui, pal, "1-Click Audio Doctor Fix").clicked() {
                     supervisor.send_command(EngineCommand::RunAudioDoctorFix);
                 }
                 if ui.button("Re-Scan Audio").clicked() {
                     supervisor.send_command(EngineCommand::RefreshAudioDoctor);
                 }
-            });
-        });
+            },
+        );
 
         if let Some(doc) = &snap.audio_doctor {
             well_frame(pal).show(ui, |ui| {
@@ -1190,9 +1206,13 @@ fn render_diagnostics_tab(
                     .map(|p| p.left_stick.deadzone as f32)
                     .unwrap_or(0.08);
                 card_frame(pal).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        section_header(ui, pal, "Precision Stick & Jitter Instruments", "Real-time polar circularity, 10x center lens, and 0.33µs sensor-clock jitter.");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    section_header_with_actions(
+                        ui,
+                        pal,
+                        "Precision Stick & Jitter Instruments",
+                        "Real-time polar circularity, 10x center lens, and 0.33µs sensor-clock jitter.",
+                        650.0,
+                        |ui| {
                             if primary_button(ui, pal, "3.0s Hands-Off Check").clicked() {
                                 supervisor.send_command(EngineCommand::StartHandsOffCalibration { slot: s.slot_index });
                             }
@@ -1202,8 +1222,8 @@ fn render_diagnostics_tab(
                             if ui.button("Reset Bench").clicked() {
                                 supervisor.send_command(EngineCommand::ResetDiagnostics { slot: s.slot_index });
                             }
-                        });
-                    });
+                        },
+                    );
 
                     ui.horizontal_wrapped(|ui| {
                         draw_stick_polar_radar(

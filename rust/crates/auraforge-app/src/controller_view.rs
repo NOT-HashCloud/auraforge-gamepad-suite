@@ -36,6 +36,9 @@ fn active_lightbar_rgb(profile: &ControllerProfile, slot: Option<&SlotSnapshot>)
             }
         }
         LightbarMode::RainbowCycle => [99, 102, 241],
+        LightbarMode::Ds4GamePassthrough => slot
+            .and_then(|s| s.game_ds4_lightbar_rgb)
+            .unwrap_or([59, 130, 246]),
     }
 }
 

@@ -1,11 +1,11 @@
 //! Lock-Free 4-Controller Supervisor (`auraforge-engine::supervisor`):
-//! - Manages up to 4 concurrent Sony controllers (`DualSense`, `DualSense Edge`, `DualShock 4`).
-//! - Integrates **DSX UDP `:6969` Mod Server**, **Event-Driven Foreground Game Watcher**
-//!   (`SetWinEventHook` -> per-game auto-profile + Windows 11 Per-Process Audio Loopback PID),
-//!   **4-Channel USB VCM / Bluetooth Biquad Audio-to-Haptics**, **USB Audio Topology Doctor**,
-//!   **`B16` Windows Default Mic Mute** (synced with DualSense orange Mic LED), and **Offline
-//!   Vector SVG QC Certificate Export** (with Before/After Hall-Effect/TMR repair comparison).
-//! - Publishes immutable `EngineUiSnapshot` frames via `Arc<ArcSwap<EngineUiSnapshot>>`.
+//! - Dedicated blocking HID reader/writer thread per connected controller (`SlotIoHandle`, #54)
+//!   so 2-4 pads never throttle a 1000 Hz USB controller.
+//! - Isolated per-slot `Win32SendInput` key tables (#24) and lowest-free slot ID reuse (#23).
+//! - Background FIFO disk-save worker & async COM workers so profile saves, Audio Doctor, and mic
+//!   tests never stall controller input (#32).
+//! - Event-driven `WM_DEVICECHANGE` USB/BT hot-plug & BT->USB promotion (#53), DSX UDP `:6969`,
+//!   game-locked WASAPI Audio-to-Haptics, and persistent per-controller QC repair baselines.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -31,7 +31,9 @@ use auraforge_drivers::vigem_ioctl::{
     VigemVirtualTarget,
 };
 use auraforge_drivers::DriverHealthReport;
-use auraforge_protocol::calibration::{CalibrationStage, StickCalibrationSession};
+use auraforge_protocol::calibration::{
+    CalibrationStage, FeatureReportOp, StickCalibrationSession,
+};
 use auraforge_protocol::ds4::Ds4OutputState;
 use auraforge_protocol::dualsense::{DualSenseOutputState, LedBrightness, MicLedMode};
 use auraforge_protocol::math::{ButtonBounceTracker, ChatterConfig, SensorClockSample};
@@ -183,6 +185,8 @@ pub struct SlotSnapshot {
     pub active_profile_name: String,
     pub gyro_ratchet_engaged: bool,
     pub game_rumble_motors: [u8; 2],
+    #[serde(default)]
+    pub game_ds4_lightbar_rgb: Option<[u8; 3]>,
     pub stick_calibration_stage: CalibrationStage,
     pub status_message: String,
 }
@@ -245,7 +249,7 @@ impl Default for EngineUiSnapshot {
     }
 }
 
-/// Non-blocking commands sent from UI, CLI, DSX UDP Server, or Foreground Game Watcher.
+/// Non-blocking commands sent from UI, CLI, DSX UDP Server, Foreground Watcher, or async workers.
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
     SelectActiveSlot(usize),
@@ -287,6 +291,13 @@ pub enum EngineCommand {
         out_dir: PathBuf,
     },
     StepHardwareStickCalibration { slot: usize, action: StickCalibCommand },
+    InternalMicLevelSampled(MicLevelReading),
+    InternalMicMuteResult(Result<bool, String>),
+    InternalAudioDoctorUpdated {
+        doctor: Option<UsbAudioDoctorReport>,
+        mic_muted: Option<bool>,
+        notice: Option<String>,
+    },
     Shutdown,
 }
 
@@ -301,6 +312,180 @@ pub enum StickCalibCommand {
     ArmFirstNvsConfirmation,
     CommitPermanentNvs { second_confirm_checked: bool },
     AbortSession,
+}
+
+// ---------------- DEDICATED PER-PAD HID WORKER & ASYNC DISK SAVER ----------------
+
+enum SlotIoCommand {
+    WriteDualSense(DualSenseOutputState),
+    WriteDs4(Ds4OutputState),
+    RunCalibrationOps(Vec<FeatureReportOp>),
+    ResetOutputs,
+    Shutdown,
+}
+
+enum SlotIoEvent {
+    Frame {
+        slot_index: usize,
+        outcome: GamepadReadOutcome,
+    },
+    CalibrationError {
+        slot_index: usize,
+        message: String,
+    },
+    Disconnected {
+        slot_index: usize,
+    },
+}
+
+struct SlotIoHandle {
+    cmd_tx: mpsc::Sender<SlotIoCommand>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SlotIoHandle {
+    // FIX #54: Spawn one blocking HID reader/writer thread per controller so multiple pads never throttle 1000 Hz USB.
+    fn spawn(
+        slot_index: usize,
+        mut dev: SonyGamepadDevice,
+        event_tx: mpsc::Sender<SlotIoEvent>,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SlotIoCommand>();
+        let worker = thread::spawn(move || {
+            let mut running = true;
+            while running {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        SlotIoCommand::WriteDualSense(state) => {
+                            let _ = dev.write_dualsense_output(&state);
+                        }
+                        SlotIoCommand::WriteDs4(state) => {
+                            let _ = dev.write_ds4_output(&state);
+                        }
+                        SlotIoCommand::RunCalibrationOps(ops) => {
+                            if let Err(e) = dev.execute_calibration_ops(&ops) {
+                                let _ = event_tx.send(SlotIoEvent::CalibrationError {
+                                    slot_index,
+                                    message: format!("HID feature error: {e}"),
+                                });
+                            }
+                        }
+                        SlotIoCommand::ResetOutputs => {
+                            if dev.candidate.model.is_dualsense_family() {
+                                let reset_state = DualSenseOutputState {
+                                    l2_bytes: TRIGGER_OFF_BYTES,
+                                    r2_bytes: TRIGGER_OFF_BYTES,
+                                    rgb: [0, 80, 255],
+                                    player_leds_count: 1,
+                                    player_led_brightness: LedBrightness::High,
+                                    mic_led: MicLedMode::Off,
+                                    compat_vibration2: true,
+                                    ..DualSenseOutputState::default()
+                                };
+                                let _ = dev.write_dualsense_output(&reset_state);
+                            } else {
+                                let _ = dev.write_ds4_output(&Ds4OutputState::default());
+                            }
+                        }
+                        SlotIoCommand::Shutdown => {
+                            running = false;
+                            break;
+                        }
+                    }
+                }
+                if !running {
+                    break;
+                }
+
+                match dev.read_next_frame(8) {
+                    Ok(GamepadReadOutcome::Timeout)
+                    | Ok(GamepadReadOutcome::WokeBluetoothExtendedMode)
+                    | Ok(GamepadReadOutcome::DroppedCorruptPacket) => {}
+                    Ok(outcome) => {
+                        if event_tx
+                            .send(SlotIoEvent::Frame {
+                                slot_index,
+                                outcome,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = event_tx.send(SlotIoEvent::Disconnected { slot_index });
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self {
+            cmd_tx,
+            worker: Some(worker),
+        }
+    }
+
+    fn send(&self, cmd: SlotIoCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    fn shutdown(&mut self, reset_outputs: bool) {
+        if reset_outputs {
+            let _ = self.cmd_tx.send(SlotIoCommand::ResetOutputs);
+        }
+        let _ = self.cmd_tx.send(SlotIoCommand::Shutdown);
+        if let Some(jh) = self.worker.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+impl Drop for SlotIoHandle {
+    fn drop(&mut self) {
+        self.shutdown(false);
+    }
+}
+
+/// FIX #32: FIFO background disk-save queue so profile/history writes never stall the input loop,
+/// while deterministically flushing all pending saves on `shutdown()`.
+struct DiskSaveWorker {
+    tx: Option<mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl DiskSaveWorker {
+    fn start() -> Self {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let worker = thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        }
+    }
+
+    fn enqueue<F: FnOnce() + Send + 'static>(&self, f: F) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Box::new(f));
+        }
+    }
+
+    fn flush_and_stop(&mut self) {
+        self.tx = None;
+        if let Some(jh) = self.worker.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+impl Drop for DiskSaveWorker {
+    fn drop(&mut self) {
+        self.flush_and_stop();
+    }
 }
 
 // ---------------- INTERNAL PER-SLOT DIAGNOSTICS & COMPOSITOR STATE ----------------
@@ -430,7 +615,9 @@ impl CircularityTracker {
 struct ActiveSlot {
     slot_index: usize,
     id_key: String,
-    device: Option<SonyGamepadDevice>,
+    io: Option<SlotIoHandle>,
+    device_path: String,
+    is_dualsense_family: bool,
     is_bluetooth: bool,
     pid: u16,
     model_name: String,
@@ -447,6 +634,7 @@ struct ActiveSlot {
     virtual_pad: Option<VigemVirtualTarget>,
     feedback_inbox: Arc<Mutex<Option<GameFeedbackEvent>>>,
     held_game_rumble: (u8, u8),
+    held_game_ds4_rgb: Option<[u8; 3]>,
     pulse_rumble: (u8, u8),
     pulse_until: Option<Instant>,
     triggers_muted_by_chord: bool,
@@ -454,7 +642,6 @@ struct ActiveSlot {
     mic_led_override: MicLedMode,
     last_sent_common47: Option<[u8; 47]>,
     last_output_push: Instant,
-    last_usb_upgrade_probe: Instant,
     effect_clock: Instant,
     pre_game_profile_idx: Option<usize>,
     calibrating_until_sec: Option<f64>,
@@ -487,7 +674,9 @@ impl ActiveSlot {
     fn new_synthetic_or_hw(
         slot_index: usize,
         id_key: String,
-        device: Option<SonyGamepadDevice>,
+        io: Option<SlotIoHandle>,
+        device_path: String,
+        is_dualsense_family: bool,
         pid: u16,
         model_name: String,
         display_name: String,
@@ -501,7 +690,9 @@ impl ActiveSlot {
         Self {
             slot_index,
             id_key,
-            device,
+            io,
+            device_path,
+            is_dualsense_family,
             is_bluetooth,
             pid,
             model_name,
@@ -518,6 +709,7 @@ impl ActiveSlot {
             virtual_pad: None,
             feedback_inbox: Arc::new(Mutex::new(None)),
             held_game_rumble: (0, 0),
+            held_game_ds4_rgb: None,
             pulse_rumble: (0, 0),
             pulse_until: None,
             triggers_muted_by_chord: false,
@@ -525,7 +717,6 @@ impl ActiveSlot {
             mic_led_override: MicLedMode::Off,
             last_sent_common47: None,
             last_output_push: now,
-            last_usb_upgrade_probe: now,
             effect_clock: now,
             pre_game_profile_idx: None,
             calibrating_until_sec: None,
@@ -600,7 +791,6 @@ impl ActiveSlot {
         (((worst + 0.02) * 100.0).ceil() as u8).clamp(3, 30)
     }
 
-    /// Ingests one packet frame; returns `true` if `B16 MicMute` requested a Windows system mic toggle.
     #[allow(clippy::too_many_arguments)]
     fn ingest_unified_frame(
         &mut self,
@@ -830,6 +1020,40 @@ impl ActiveSlot {
         );
     }
 
+    fn resolve_lightbar_rgb(
+        &self,
+        prof: &ControllerProfile,
+        left_trigger_u8: u8,
+        dsx_override: Option<&DsxSlotOverride>,
+    ) -> [u8; 3] {
+        let base_rgb = match prof.lightbar_mode {
+            LightbarMode::ManualRgb => prof.lightbar_rgb,
+            LightbarMode::ProfileBlue => [0, 80, 255],
+            LightbarMode::Off => [0, 0, 0],
+            LightbarMode::BatteryGradient => {
+                if self.battery_pct >= 65 {
+                    [0, 220, 60]
+                } else if self.battery_pct >= 30 {
+                    [245, 165, 0]
+                } else {
+                    [235, 30, 30]
+                }
+            }
+            LightbarMode::RainbowCycle => {
+                // FIX #30: Advance Rainbow hue from persistent slot effect_clock.
+                let hue = ((left_trigger_u8 as f32) * 0.001
+                    + (self.effect_clock.elapsed().as_secs_f32() * 0.25))
+                    .fract();
+                hsv_to_rgb(hue.abs(), 1.0, 1.0)
+            }
+            LightbarMode::Ds4GamePassthrough => {
+                // FIX #53: Forward live Virtual DS4 game lightbar RGB when available.
+                self.held_game_ds4_rgb.unwrap_or(prof.lightbar_rgb)
+            }
+        };
+        dsx_override.and_then(|ov| ov.rgb).unwrap_or(base_rgb)
+    }
+
     fn flush_physical_outputs(
         &mut self,
         prof: &ControllerProfile,
@@ -846,6 +1070,9 @@ impl ActiveSlot {
                     .round()
                     .clamp(0.0, 255.0) as u8;
                 self.held_game_rumble = (l, r);
+                if let Some(ds4_rgb) = ev.ds4_lightbar_rgb {
+                    self.held_game_ds4_rgb = Some(ds4_rgb);
+                }
             }
         }
 
@@ -860,7 +1087,6 @@ impl ActiveSlot {
         let game_l = self.held_game_rumble.0.max(self.pulse_rumble.0);
         let game_r = self.held_game_rumble.1.max(self.pulse_rumble.1);
 
-        // Over wireless Bluetooth, blend WASAPI biquad envelope haptics seamlessly with trigger haptics.
         let hap_l = if self.is_bluetooth {
             mapped.trigger_haptic_motors.0.max(bt_audio_haptics.0)
         } else {
@@ -872,31 +1098,7 @@ impl ActiveSlot {
             mapped.trigger_haptic_motors.1
         };
 
-        let base_rgb = match prof.lightbar_mode {
-            LightbarMode::ManualRgb => prof.lightbar_rgb,
-            LightbarMode::ProfileBlue => [0, 80, 255],
-            LightbarMode::Off => [0, 0, 0],
-            LightbarMode::BatteryGradient => {
-                if self.battery_pct >= 65 {
-                    [0, 220, 60]
-                } else if self.battery_pct >= 30 {
-                    [245, 165, 0]
-                } else {
-                    [235, 30, 30]
-                }
-            }
-            LightbarMode::RainbowCycle => {
-                // FIX #30: Advance Rainbow hue from persistent slot effect_clock instead of Instant::now().
-                let hue = ((mapped.x360_report.left_trigger as f32) * 0.001
-                    + (self.effect_clock.elapsed().as_secs_f32() * 0.25))
-                    .fract();
-                hsv_to_rgb(hue.abs(), 1.0, 1.0)
-            }
-        };
-
-        let rgb = dsx_override
-            .and_then(|ov| ov.rgb)
-            .unwrap_or(base_rgb);
+        let rgb = self.resolve_lightbar_rgb(prof, mapped.x360_report.left_trigger, dsx_override);
         let player_leds = dsx_override
             .and_then(|ov| ov.player_leds_count)
             .unwrap_or(prof.player_leds);
@@ -904,11 +1106,11 @@ impl ActiveSlot {
             .and_then(|ov| ov.mic_led)
             .unwrap_or(self.mic_led_override);
 
-        let Some(dev) = self.device.as_mut() else {
+        let Some(io) = self.io.as_ref() else {
             return;
         };
 
-        if dev.candidate.model.is_dualsense_family() {
+        if self.is_dualsense_family {
             let eff_l2 = dsx_override
                 .and_then(|ov| ov.l2_effect)
                 .unwrap_or(prof.l2_effect);
@@ -950,7 +1152,8 @@ impl ActiveSlot {
             let common47 = state.build_common_47();
             let dirty = self.last_sent_common47 != Some(common47)
                 || now.duration_since(self.last_output_push) >= Duration::from_millis(250);
-            if dirty && dev.write_dualsense_output(&state).is_ok() {
+            if dirty {
+                io.send(SlotIoCommand::WriteDualSense(state));
                 self.last_sent_common47 = Some(common47);
                 self.last_output_push = now;
             }
@@ -962,35 +1165,20 @@ impl ActiveSlot {
                 flash_on: 0,
                 flash_off: 0,
             };
-            if dev.write_ds4_output(&ds4_out).is_ok() {
-                self.last_output_push = now;
-            }
+            io.send(SlotIoCommand::WriteDs4(ds4_out));
+            self.last_output_push = now;
         }
     }
 
     // FIX #48: Release Adaptive Trigger resistance and zero rumble motors before stopping or quitting.
     fn reset_physical_outputs(&mut self) {
         self.held_game_rumble = (0, 0);
+        self.held_game_ds4_rgb = None;
         self.pulse_rumble = (0, 0);
         self.pulse_until = None;
         self.last_sent_common47 = None;
-        let Some(dev) = self.device.as_mut() else {
-            return;
-        };
-        if dev.candidate.model.is_dualsense_family() {
-            let reset_state = DualSenseOutputState {
-                l2_bytes: TRIGGER_OFF_BYTES,
-                r2_bytes: TRIGGER_OFF_BYTES,
-                rgb: [0, 80, 255],
-                player_leds_count: 1,
-                player_led_brightness: LedBrightness::High,
-                mic_led: MicLedMode::Off,
-                compat_vibration2: true,
-                ..DualSenseOutputState::default()
-            };
-            let _ = dev.write_dualsense_output(&reset_state);
-        } else {
-            let _ = dev.write_ds4_output(&Ds4OutputState::default());
+        if let Some(io) = self.io.as_ref() {
+            io.send(SlotIoCommand::ResetOutputs);
         }
     }
 
@@ -1011,7 +1199,7 @@ impl ActiveSlot {
             None => ((0.0, 0.0), (0.0, 0.0), false),
         };
 
-        // FIX #31: Keep Gyro grade Untested until the 3.0s Hands-Off Check has measured resting drift.
+        // FIX #31: Keep Gyro grade Untested until 3.0s Hands-Off Check has measured resting drift.
         let gyro_grade = if !self.calibrated_once {
             DiagnosticGrade::Untested
         } else if self.rest_gyro_drift_dps > 4.0 {
@@ -1137,6 +1325,7 @@ impl ActiveSlot {
             active_profile_name: prof_name,
             gyro_ratchet_engaged: gyro_engaged,
             game_rumble_motors: [self.held_game_rumble.0, self.held_game_rumble.1],
+            game_ds4_lightbar_rgb: self.held_game_ds4_rgb,
             stick_calibration_stage: self
                 .calib_session
                 .as_ref()
@@ -1159,7 +1348,6 @@ pub struct EngineSupervisor {
 }
 
 impl EngineSupervisor {
-    /// Starts production engine with DSX UDP `:6969` discovery files and `SetWinEventHook` Game Watcher.
     pub fn start_default() -> Self {
         Self::start_with_options(
             get_appdata_auraforge_dir(),
@@ -1169,7 +1357,6 @@ impl EngineSupervisor {
         )
     }
 
-    /// Starts isolated engine instance (ephemeral UDP port `0`, no global discovery file overwrite).
     pub fn start_with_appdata_dir(appdata_dir: PathBuf) -> Self {
         Self::start_with_options(appdata_dir, 0, false, false)
     }
@@ -1183,11 +1370,9 @@ impl EngineSupervisor {
         let profiles = load_or_migrate_profiles(&appdata_dir);
         let known_map = load_known_controllers(&appdata_dir);
 
-        // FIX #9: Single-owner HidHideController for the engine's lifetime.
         let hidhide = HidHideController::new(appdata_dir.join("hidhide_state.json"));
         let health = build_driver_health(&hidhide, None);
 
-        // Bind DSX UDP Mod Server (falling back to OS ephemeral port if another DSX app owns 6969).
         let dsx_server = DsxUdpServer::start(
             preferred_udp_port,
             write_dsx_port_files,
@@ -1207,7 +1392,6 @@ impl EngineSupervisor {
             String::new()
         };
 
-        // FIX #25: Load saved Audio-to-Haptics configuration on startup.
         let audio_haptics: AudioHapticsConfig =
             read_json_with_backup(&appdata_dir.join("audio_haptics_v3.json")).unwrap_or_default();
         let audio_doctor = inspect_usb_audio_topology().ok();
@@ -1233,12 +1417,21 @@ impl EngineSupervisor {
 
         let fg_watcher = if enable_foreground_hook {
             let tx_fg = cmd_tx.clone();
-            Some(ForegroundGameWatcher::start(move |ev| {
-                let _ = tx_fg.send(EngineCommand::NotifyForegroundProcess {
-                    pid: ev.pid,
-                    exe_name: ev.exe_name,
-                });
-            }))
+            let rescan_dev = Arc::clone(&rescan_requested);
+            let tx_dev = cmd_tx.clone();
+            Some(ForegroundGameWatcher::start_with_device_change(
+                move |ev| {
+                    let _ = tx_fg.send(EngineCommand::NotifyForegroundProcess {
+                        pid: ev.pid,
+                        exe_name: ev.exe_name,
+                    });
+                },
+                move || {
+                    // FIX #53: WM_DEVICECHANGE wakes controller discovery immediately on USB/BT plug/unplug.
+                    rescan_dev.store(true, Ordering::SeqCst);
+                    let _ = tx_dev.send(EngineCommand::ForceReprobeTransports);
+                },
+            ))
         } else {
             None
         };
@@ -1247,6 +1440,7 @@ impl EngineSupervisor {
         let rescan_clone = Arc::clone(&rescan_requested);
         let ui_vis_clone = Arc::clone(&ui_visible);
         let run_clone = Arc::clone(&running);
+        let cmd_tx_worker = cmd_tx.clone();
 
         let worker = thread::spawn(move || {
             run_supervisor_worker(
@@ -1260,6 +1454,7 @@ impl EngineSupervisor {
                 startup_notice,
                 audio_doctor,
                 windows_mic_muted,
+                cmd_tx_worker,
                 cmd_rx,
                 snap_clone,
                 rescan_clone,
@@ -1279,22 +1474,19 @@ impl EngineSupervisor {
         }
     }
 
-    /// Zero-lock snapshot read safe to call at 60+ FPS on the UI thread.
     pub fn snapshot(&self) -> Arc<EngineUiSnapshot> {
         self.snapshot.load_full()
     }
 
-    /// Sends a non-blocking command to the background engine thread.
     pub fn send_command(&self, cmd: EngineCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    /// Invoked by Win32 `WM_DEVICECHANGE` (or UI Re-Probe button) to trigger immediate USB/BT discovery.
     pub fn notify_device_change(&self) {
         self.rescan_requested.store(true, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(EngineCommand::ForceReprobeTransports);
     }
 
-    /// FIX #54: Pauses 60 Hz UI snapshot heap clones while hidden in 0-VRAM tray mode or minimized.
     pub fn set_ui_visible(&self, visible: bool) {
         self.ui_visible.store(visible, Ordering::Relaxed);
     }
@@ -1375,8 +1567,10 @@ fn publish_ui_snapshot(
 ) {
     let clamped_active = if slots.is_empty() {
         0
+    } else if slots.iter().any(|s| s.slot_index == active_slot_idx) {
+        active_slot_idx
     } else {
-        active_slot_idx.min(slots.len() - 1)
+        slots[0].slot_index
     };
     let snap = EngineUiSnapshot {
         active_slot: clamped_active,
@@ -1419,6 +1613,7 @@ fn run_supervisor_worker(
     mut last_system_notice: String,
     mut audio_doctor: Option<UsbAudioDoctorReport>,
     mut windows_mic_muted: Option<bool>,
+    cmd_tx: mpsc::Sender<EngineCommand>,
     cmd_rx: mpsc::Receiver<EngineCommand>,
     snapshot_swap: Arc<ArcSwap<EngineUiSnapshot>>,
     rescan_requested: Arc<AtomicBool>,
@@ -1435,7 +1630,11 @@ fn run_supervisor_worker(
     let mut last_game_exit_probe = Instant::now();
     let mut slots: Vec<ActiveSlot> = Vec::new();
     let mut vigem_bus = VigemBusConnection::connect().ok();
-    let mut send_input = Win32SendInput::new();
+    // FIX #24: One independent Win32SendInput held-key state per controller slot.
+    let mut slot_send_inputs: [Win32SendInput; MAX_CONTROLLER_SLOTS] =
+        std::array::from_fn(|_| Win32SendInput::new());
+    let (io_event_tx, io_event_rx) = mpsc::channel::<SlotIoEvent>();
+    let mut disk_saver = DiskSaveWorker::start();
     let mut audio_engine = AudioHapticsEngine::new();
     if audio_haptics_cfg.enabled {
         audio_engine.set_target_game_pid(0);
@@ -1445,7 +1644,6 @@ fn run_supervisor_worker(
     let chatter_cfg = ChatterConfig::default();
     let mut foreground_exe = String::new();
     let mut foreground_pid: u32 = 0;
-    // FIX #43: Persist Before-Repair baselines on disk keyed by controller id_key.
     let mut before_repair_baselines = load_before_repair_baselines(&appdata_dir);
     let mut last_exported_qc_html: Option<String> = None;
 
@@ -1462,18 +1660,24 @@ fn run_supervisor_worker(
         let now = Instant::now();
         let now_sec = start_clock.elapsed().as_secs_f64();
 
-        let first_cmd = if slots.is_empty() && !rescan_requested.load(Ordering::Relaxed) {
-            cmd_rx.recv_timeout(Duration::from_millis(60)).ok()
-        } else {
-            cmd_rx.try_recv().ok()
-        };
+        let mut io_events: Vec<SlotIoEvent> = Vec::new();
+        let mut cmds: Vec<EngineCommand> = Vec::new();
 
-        let mut cmds = Vec::new();
-        if let Some(c) = first_cmd {
-            cmds.push(c);
+        if slots.is_empty() && !rescan_requested.load(Ordering::Relaxed) {
+            if let Ok(c) = cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                cmds.push(c);
+            }
+        } else if !slots.is_empty() {
+            if let Ok(ev) = io_event_rx.recv_timeout(Duration::from_millis(4)) {
+                io_events.push(ev);
+            }
         }
+
         while let Ok(c) = cmd_rx.try_recv() {
             cmds.push(c);
+        }
+        while let Ok(ev) = io_event_rx.try_recv() {
+            io_events.push(ev);
         }
 
         let mut commands_processed = false;
@@ -1503,7 +1707,9 @@ fn run_supervisor_worker(
                 EngineCommand::ResetDiagnostics { slot } => {
                     if let Some(s) = slots.iter_mut().find(|s| s.slot_index == slot) {
                         s.reset_diagnostics();
-                        send_input.release_all();
+                        if let Some(si) = slot_send_inputs.get_mut(s.slot_index) {
+                            si.release_all();
+                        }
                         s.status_message = "Session diagnostics reset".to_string();
                     }
                 }
@@ -1518,7 +1724,7 @@ fn run_supervisor_worker(
                             None
                         };
                         if let Some(pname) = updated_name {
-                            let _ = save_v3_profiles(&appdata_dir, &profiles);
+                            enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
                             s.status_message =
                                 format!("Applied {:.0}% deadzone to '{}'", rec * 100.0, pname);
                         }
@@ -1541,11 +1747,12 @@ fn run_supervisor_worker(
                             if let Some(mut vp) = s.virtual_pad.take() {
                                 vp.unplug();
                             }
-                            // FIX #20: Uncloak only this controller's HID path instead of all pads.
-                            if let Some(dev) = &s.device {
-                                let _ = hidhide.uncloak_hid_path(&dev.candidate.device_path);
+                            if !s.device_path.is_empty() {
+                                let _ = hidhide.uncloak_hid_path(&s.device_path);
                             }
-                            send_input.release_all();
+                            if let Some(si) = slot_send_inputs.get_mut(s.slot_index) {
+                                si.release_all();
+                            }
                             s.reset_physical_outputs();
                             reconnect_memory.insert(
                                 s.id_key.clone(),
@@ -1560,10 +1767,8 @@ fn run_supervisor_worker(
                                 vp.unplug();
                             }
                             let prof = profiles.get(s.profile_idx).cloned().unwrap_or_default();
-                            if prof.auto_cloak_hidhide {
-                                if let Some(dev) = &s.device {
-                                    let _ = hidhide.cloak_hid_path(&dev.candidate.device_path);
-                                }
+                            if prof.auto_cloak_hidhide && !s.device_path.is_empty() {
+                                let _ = hidhide.cloak_hid_path(&s.device_path);
                             }
                             let inbox = Arc::clone(&s.feedback_inbox);
                             match bus.plugin_target(
@@ -1596,7 +1801,6 @@ fn run_supervisor_worker(
                     }
                 }
                 EngineCommand::SelectProfile { slot, profile_idx } => {
-                    // FIX #56: Allow profile selection both with a live controller and in offline standby mode.
                     if profile_idx < profiles.len() {
                         standby_profile_idx = profile_idx;
                         standby_pre_game_profile_idx = None;
@@ -1616,7 +1820,7 @@ fn run_supervisor_worker(
                 } => {
                     if let Some(dst) = profiles.get_mut(profile_idx) {
                         *dst = profile;
-                        let _ = save_v3_profiles(&appdata_dir, &profiles);
+                        enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
                     }
                 }
                 EngineCommand::CreateProfile { name } => {
@@ -1627,11 +1831,10 @@ fn run_supervisor_worker(
                     let created_name = p.name.clone();
                     profiles.push(p);
                     standby_profile_idx = profiles.len() - 1;
-                    let _ = save_v3_profiles(&appdata_dir, &profiles);
+                    enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
                     last_system_notice = format!("Created profile '{created_name}'");
                 }
                 EngineCommand::DeleteProfile { profile_idx } => {
-                    // FIX #27: Shift profile indices > deleted_idx down by 1 so active pads keep their profile.
                     if profiles.len() > 1 && profile_idx < profiles.len() {
                         let removed_name = profiles.remove(profile_idx).name;
                         let new_len = profiles.len();
@@ -1646,7 +1849,7 @@ fn run_supervisor_worker(
                                 .pre_game_profile_idx
                                 .map(|idx| adjust_index_after_delete(idx, profile_idx, new_len));
                         }
-                        let _ = save_v3_profiles(&appdata_dir, &profiles);
+                        enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
                         last_system_notice = format!("Deleted profile '{removed_name}'");
                     }
                 }
@@ -1657,7 +1860,7 @@ fn run_supervisor_worker(
                         changed = true;
                     }
                     if changed {
-                        save_known_controllers(&appdata_dir, &known_map);
+                        enqueue_known_save(&disk_saver, &appdata_dir, &known_map);
                     }
                     for s in &mut slots {
                         if s.id_key == id_key && !nickname.trim().is_empty() {
@@ -1671,7 +1874,6 @@ fn run_supervisor_worker(
                     r2,
                     intensity,
                 } => {
-                    // FIX #25 & #56: Edit active slot OR standby profile and save immediately to profiles_v3.json.
                     let target_prof_idx =
                         if let Some(s) = slots.iter_mut().find(|s| s.slot_index == slot) {
                             s.triggers_muted_by_chord = false;
@@ -1689,7 +1891,7 @@ fn run_supervisor_worker(
                         if let Some(iv) = intensity {
                             p.trigger_intensity = iv;
                         }
-                        let _ = save_v3_profiles(&appdata_dir, &profiles);
+                        enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
                     }
                 }
                 EngineCommand::SetLeds {
@@ -1719,7 +1921,7 @@ fn run_supervisor_worker(
                             prof_changed = true;
                         }
                         if prof_changed {
-                            let _ = save_v3_profiles(&appdata_dir, &profiles);
+                            enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
                         }
                     }
                 }
@@ -1759,7 +1961,6 @@ fn run_supervisor_worker(
                     audio_engine.set_target_game_pid(target_audio_pid);
                 }
                 EngineCommand::SetAudioHapticsConfig(new_cfg) => {
-                    // FIX #25 & #50: Persist Audio-to-Haptics settings and route game-only vs system loopback.
                     audio_haptics_cfg = new_cfg;
                     let target_audio_pid = if new_cfg.game_only_process_loopback {
                         active_game_pid
@@ -1768,12 +1969,12 @@ fn run_supervisor_worker(
                     };
                     audio_engine.set_target_game_pid(target_audio_pid);
                     audio_engine.update_config(new_cfg);
-                    if let Ok(json) = serde_json::to_string_pretty(&new_cfg) {
-                        let _ = atomic_write_str_with_backup(
-                            &appdata_dir.join("audio_haptics_v3.json"),
-                            &json,
-                        );
-                    }
+                    let cfg_path = appdata_dir.join("audio_haptics_v3.json");
+                    disk_saver.enqueue(move || {
+                        if let Ok(json) = serde_json::to_string_pretty(&new_cfg) {
+                            let _ = atomic_write_str_with_backup(&cfg_path, &json);
+                        }
+                    });
                     last_system_notice = if new_cfg.enabled {
                         if new_cfg.game_only_process_loopback {
                             "Audio-to-Haptics enabled (Linked Game Audio mode)".to_string()
@@ -1790,34 +1991,80 @@ fn run_supervisor_worker(
                         "Playing 48 kHz DualSense USB Speaker sweep (140Hz -> 1.4kHz)".to_string();
                 }
                 EngineCommand::RefreshAudioDoctor => {
-                    audio_doctor = inspect_usb_audio_topology().ok();
-                    windows_mic_muted = get_windows_default_mic_mute().ok();
+                    // FIX #32: Offload COM Audio Doctor inspection off the input loop.
+                    let tx_async = cmd_tx.clone();
+                    thread::spawn(move || {
+                        let doc = inspect_usb_audio_topology().ok();
+                        let muted = get_windows_default_mic_mute().ok();
+                        let _ = tx_async.send(EngineCommand::InternalAudioDoctorUpdated {
+                            doctor: doc,
+                            mic_muted: muted,
+                            notice: None,
+                        });
+                    });
                 }
-                EngineCommand::RunAudioDoctorFix => match apply_one_click_audio_doctor_fix() {
-                    Ok(msg) => {
-                        last_system_notice = msg;
-                        audio_doctor = inspect_usb_audio_topology().ok();
-                    }
-                    Err(e) => {
-                        last_system_notice = format!("Audio Doctor error: {e}");
-                    }
-                },
+                EngineCommand::RunAudioDoctorFix => {
+                    let tx_async = cmd_tx.clone();
+                    thread::spawn(move || {
+                        let notice = match apply_one_click_audio_doctor_fix() {
+                            Ok(msg) => Some(msg),
+                            Err(e) => Some(format!("Audio Doctor error: {e}")),
+                        };
+                        let doc = inspect_usb_audio_topology().ok();
+                        let muted = get_windows_default_mic_mute().ok();
+                        let _ = tx_async.send(EngineCommand::InternalAudioDoctorUpdated {
+                            doctor: doc,
+                            mic_muted: muted,
+                            notice,
+                        });
+                    });
+                }
                 EngineCommand::SampleMicrophoneLevel { duration_ms } => {
-                    if let Ok(reading) = sample_default_microphone_level(duration_ms) {
-                        mic_level = reading;
-                        last_system_notice = format!(
-                            "Mic level: {:.1} dBFS ({})",
-                            reading.db_fs,
-                            if reading.signal_present {
-                                "Signal Detected"
-                            } else {
-                                "Quiet / Muted"
-                            }
-                        );
-                    }
+                    // FIX #32: Offload blocking WASAPI mic sampling off the input loop.
+                    let tx_async = cmd_tx.clone();
+                    thread::spawn(move || {
+                        if let Ok(reading) = sample_default_microphone_level(duration_ms) {
+                            let _ = tx_async.send(EngineCommand::InternalMicLevelSampled(reading));
+                        }
+                    });
                 }
                 EngineCommand::ToggleWindowsMicMute => {
-                    execute_windows_mic_toggle(&mut slots, &mut windows_mic_muted, &mut last_system_notice);
+                    let tx_async = cmd_tx.clone();
+                    thread::spawn(move || {
+                        let res = toggle_windows_default_mic_mute();
+                        let _ = tx_async.send(EngineCommand::InternalMicMuteResult(res));
+                    });
+                }
+                EngineCommand::InternalMicLevelSampled(reading) => {
+                    mic_level = reading;
+                    last_system_notice = format!(
+                        "Mic level: {:.1} dBFS ({})",
+                        reading.db_fs,
+                        if reading.signal_present {
+                            "Signal Detected"
+                        } else {
+                            "Quiet / Muted"
+                        }
+                    );
+                }
+                EngineCommand::InternalMicMuteResult(res) => {
+                    apply_windows_mic_mute_result(
+                        &mut slots,
+                        &mut windows_mic_muted,
+                        &mut last_system_notice,
+                        res,
+                    );
+                }
+                EngineCommand::InternalAudioDoctorUpdated {
+                    doctor,
+                    mic_muted,
+                    notice,
+                } => {
+                    audio_doctor = doctor;
+                    windows_mic_muted = mic_muted;
+                    if let Some(msg) = notice {
+                        last_system_notice = msg;
+                    }
                 }
                 EngineCommand::CaptureBeforeRepairBaseline { slot } => {
                     if let Some(s) = slots.iter().find(|s| s.slot_index == slot) {
@@ -1825,7 +2072,11 @@ fn run_supervisor_worker(
                         let cert =
                             QcCertificate::from_slot(snap, RepairShopMetadata::default(), None);
                         before_repair_baselines.insert(s.id_key.clone(), cert);
-                        save_before_repair_baselines(&appdata_dir, &before_repair_baselines);
+                        let app_copy = appdata_dir.clone();
+                        let map_copy = before_repair_baselines.clone();
+                        disk_saver.enqueue(move || {
+                            save_before_repair_baselines(&app_copy, &map_copy);
+                        });
                         last_system_notice = format!(
                             "Saved 'Before Repair' baseline on disk for '{}'",
                             s.display_name
@@ -1851,7 +2102,11 @@ fn run_supervisor_worker(
 
                     match export_qc_bundle(&cert, &out_dir) {
                         Ok(paths) => {
-                            append_qc_history(&appdata_dir, &cert);
+                            let app_copy = appdata_dir.clone();
+                            let cert_copy = cert.clone();
+                            disk_saver.enqueue(move || {
+                                append_qc_history(&app_copy, &cert_copy);
+                            });
                             let html_str = paths.html_path.to_string_lossy().into_owned();
                             last_system_notice = format!("Exported QC Certificate -> {html_str}");
                             last_exported_qc_html = Some(html_str);
@@ -1873,13 +2128,6 @@ fn run_supervisor_worker(
             break;
         }
 
-        let dsx_snap = dsx_server.as_ref().map(|s| s.snapshot());
-        let (dsx_pkts, dsx_live) = match &dsx_snap {
-            Some(sn) => (sn.packets_received, sn.any_live(Instant::now(), dsx_timeout)),
-            None => (0, false),
-        };
-
-        // FIX #41 & #50: Detect when a watched linked game exits even if focus returned straight to AURAForge.
         if let Some(live_pid) = watched_live_game_pid {
             if now.duration_since(last_game_exit_probe) >= Duration::from_secs(1) {
                 last_game_exit_probe = now;
@@ -1900,8 +2148,13 @@ fn run_supervisor_worker(
             }
         }
 
+        let dsx_snap = dsx_server.as_ref().map(|s| s.snapshot());
+        let (dsx_pkts, dsx_live) = match &dsx_snap {
+            Some(sn) => (sn.packets_received, sn.any_live(Instant::now(), dsx_timeout)),
+            None => (0, false),
+        };
+
         if commands_processed {
-            // FIX #28 & #19: Hot-switch X360 <-> DS4 virtual target or HidHide cloak if active profile changed.
             sync_running_virtual_pads(
                 &mut slots,
                 &profiles,
@@ -1941,8 +2194,9 @@ fn run_supervisor_worker(
             );
         }
 
+        // FIX #32 & #53: Event-driven scans via WM_DEVICECHANGE / Re-Probe; only poll periodically when idle (0 pads).
         let should_scan = rescan_requested.swap(false, Ordering::Relaxed)
-            || now.duration_since(last_scan) >= Duration::from_millis(2500);
+            || (slots.is_empty() && now.duration_since(last_scan) >= Duration::from_secs(3));
 
         if should_scan {
             last_scan = Instant::now();
@@ -1955,6 +2209,8 @@ fn run_supervisor_worker(
                     &mut slots,
                     &mut known_map,
                     &appdata_dir,
+                    &disk_saver,
+                    &io_event_tx,
                     init_prof,
                     &profiles,
                     &mut vigem_bus,
@@ -1964,7 +2220,6 @@ fn run_supervisor_worker(
             }
         }
 
-        // Sync Slot 0 presence & battery % into DSX UDP Server for bidirectional mod replies
         if let Some(srv) = &dsx_server {
             if let Some(s0) = slots.first() {
                 srv.sync_telemetry_for_replies(true, s0.battery_pct);
@@ -1974,126 +2229,138 @@ fn run_supervisor_worker(
         }
 
         let bt_audio_motors = audio_engine.bluetooth_haptic_motors();
-        let per_slot_timeout_ms = if slots.len() <= 1 { 8 } else { 2 };
-        let mut disconnected_indices = Vec::new();
+        let mut disconnected_slot_ids: Vec<usize> = Vec::new();
         let mut b16_toggle_requested = false;
 
-        for (vec_idx, slot) in slots.iter_mut().enumerate() {
-            if slot.is_bluetooth
-                && Instant::now().duration_since(slot.last_usb_upgrade_probe)
-                    >= Duration::from_secs(2)
-            {
-                slot.last_usb_upgrade_probe = Instant::now();
-                if let Ok(api) = HidApi::new() {
-                    if has_active_usb_candidate(&api, Some(&slot.mac_address)) {
-                        rescan_requested.store(true, Ordering::SeqCst);
+        for io_ev in io_events {
+            match io_ev {
+                SlotIoEvent::CalibrationError {
+                    slot_index,
+                    message,
+                } => {
+                    if let Some(s) = slots.iter_mut().find(|s| s.slot_index == slot_index) {
+                        s.status_message = message;
                     }
                 }
-            }
-
-            let slot_dsx_ov = dsx_snap.as_ref().and_then(|sn| {
-                let ov = sn.slots.get(slot.slot_index)?;
-                ov.is_live(Instant::now(), dsx_timeout).then_some(ov)
-            });
-
-            let read_res = match slot.device.as_mut() {
-                Some(dev) => dev.read_next_frame(per_slot_timeout_ms),
-                None => continue,
-            };
-
-            let prev_prof_idx = slot.profile_idx;
-            match read_res {
-                Ok(GamepadReadOutcome::Timeout)
-                | Ok(GamepadReadOutcome::WokeBluetoothExtendedMode)
-                | Ok(GamepadReadOutcome::DroppedCorruptPacket) => {}
-                Ok(GamepadReadOutcome::DualSense {
-                    frame,
-                    clock_jitter,
-                    transport_hint,
-                }) => {
-                    slot.is_bluetooth = frame.is_bluetooth;
-                    slot.battery_pct = frame.battery_pct;
-                    slot.battery_state = format!("{:?}", frame.battery_state);
-                    slot.transport_hint = transport_hint;
-                    let sensor_dt_sec = clock_jitter.map(|c| c.sensor_dt_ms / 1000.0);
-                    let unified = UnifiedPadInput::from_dualsense(&frame, now_sec, sensor_dt_sec);
-                    if slot.ingest_unified_frame(
-                        &unified,
-                        clock_jitter,
-                        &profiles,
-                        &chatter_cfg,
-                        &mut send_input,
-                        slot_dsx_ov,
-                        bt_audio_motors,
-                    ) {
-                        b16_toggle_requested = true;
+                SlotIoEvent::Disconnected { slot_index } => {
+                    if !disconnected_slot_ids.contains(&slot_index) {
+                        disconnected_slot_ids.push(slot_index);
                     }
                 }
-                Ok(GamepadReadOutcome::DualShock4 {
-                    frame,
-                    sensor_dt_sec,
-                }) => {
-                    slot.is_bluetooth = frame.is_bluetooth;
-                    slot.battery_pct = frame.battery_pct;
-                    slot.battery_state = format!("{:?}", frame.battery_state);
-                    let unified = UnifiedPadInput::from_ds4(&frame, now_sec, sensor_dt_sec);
-                    if slot.ingest_unified_frame(
-                        &unified,
-                        None,
-                        &profiles,
-                        &chatter_cfg,
-                        &mut send_input,
-                        slot_dsx_ov,
-                        bt_audio_motors,
-                    ) {
-                        b16_toggle_requested = true;
+                SlotIoEvent::Frame {
+                    slot_index,
+                    outcome,
+                } => {
+                    let Some(slot) = slots.iter_mut().find(|s| s.slot_index == slot_index) else {
+                        continue;
+                    };
+                    let prev_prof_idx = slot.profile_idx;
+                    let slot_dsx_ov = dsx_snap.as_ref().and_then(|sn| {
+                        let ov = sn.slots.get(slot.slot_index)?;
+                        ov.is_live(Instant::now(), dsx_timeout).then_some(ov)
+                    });
+                    let slot_si =
+                        &mut slot_send_inputs[slot.slot_index.min(MAX_CONTROLLER_SLOTS - 1)];
+
+                    match outcome {
+                        GamepadReadOutcome::DualSense {
+                            frame,
+                            clock_jitter,
+                            transport_hint,
+                        } => {
+                            slot.is_bluetooth = frame.is_bluetooth;
+                            slot.battery_pct = frame.battery_pct;
+                            slot.battery_state = format!("{:?}", frame.battery_state);
+                            slot.transport_hint = transport_hint;
+                            let sensor_dt_sec = clock_jitter.map(|c| c.sensor_dt_ms / 1000.0);
+                            let unified =
+                                UnifiedPadInput::from_dualsense(&frame, now_sec, sensor_dt_sec);
+                            if slot.ingest_unified_frame(
+                                &unified,
+                                clock_jitter,
+                                &profiles,
+                                &chatter_cfg,
+                                slot_si,
+                                slot_dsx_ov,
+                                bt_audio_motors,
+                            ) {
+                                b16_toggle_requested = true;
+                            }
+                        }
+                        GamepadReadOutcome::DualShock4 {
+                            frame,
+                            sensor_dt_sec,
+                        } => {
+                            slot.is_bluetooth = frame.is_bluetooth;
+                            slot.battery_pct = frame.battery_pct;
+                            slot.battery_state = format!("{:?}", frame.battery_state);
+                            let unified = UnifiedPadInput::from_ds4(&frame, now_sec, sensor_dt_sec);
+                            if slot.ingest_unified_frame(
+                                &unified,
+                                None,
+                                &profiles,
+                                &chatter_cfg,
+                                slot_si,
+                                slot_dsx_ov,
+                                bt_audio_motors,
+                            ) {
+                                b16_toggle_requested = true;
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if slot.profile_idx != prev_prof_idx {
+                        sync_single_slot_virtual_pad(
+                            slot,
+                            &profiles,
+                            &mut vigem_bus,
+                            &mut hidhide,
+                            &mut reconnect_memory,
+                        );
                     }
                 }
-                Err(_) => {
-                    disconnected_indices.push(vec_idx);
-                }
-            }
-            if slot.profile_idx != prev_prof_idx {
-                sync_single_slot_virtual_pad(
-                    slot,
-                    &profiles,
-                    &mut vigem_bus,
-                    &mut hidhide,
-                    &mut reconnect_memory,
-                );
             }
         }
 
         if b16_toggle_requested {
-            execute_windows_mic_toggle(&mut slots, &mut windows_mic_muted, &mut last_system_notice);
+            let tx_async = cmd_tx.clone();
+            thread::spawn(move || {
+                let res = toggle_windows_default_mic_mute();
+                let _ = tx_async.send(EngineCommand::InternalMicMuteResult(res));
+            });
         }
 
-        for idx in disconnected_indices.into_iter().rev() {
-            let mut removed = slots.remove(idx);
-            let was_running = removed.virtual_pad.is_some();
-            // FIX #19: Remember profile & virtual-pad active state across short disconnects.
-            reconnect_memory.insert(
-                removed.id_key.clone(),
-                ReconnectSlotState {
-                    profile_idx: removed.profile_idx,
-                    virtual_pad_active: was_running,
-                },
-            );
-            if let Some(mut vp) = removed.virtual_pad.take() {
-                vp.unplug();
+        for disc_slot_idx in disconnected_slot_ids {
+            if let Some(pos) = slots.iter().position(|s| s.slot_index == disc_slot_idx) {
+                let mut removed = slots.remove(pos);
+                let was_running = removed.virtual_pad.is_some();
+                reconnect_memory.insert(
+                    removed.id_key.clone(),
+                    ReconnectSlotState {
+                        profile_idx: removed.profile_idx,
+                        virtual_pad_active: was_running,
+                    },
+                );
+                if let Some(mut io) = removed.io.take() {
+                    io.shutdown(false);
+                }
+                if let Some(mut vp) = removed.virtual_pad.take() {
+                    vp.unplug();
+                }
+                if !removed.device_path.is_empty() {
+                    let _ = hidhide.uncloak_hid_path(&removed.device_path);
+                }
+                if let Some(si) = slot_send_inputs.get_mut(removed.slot_index) {
+                    si.release_all();
+                }
+                rescan_requested.store(true, Ordering::SeqCst);
             }
-            // FIX #20: Uncloak only the disconnected pad's path so remaining pads stay hidden.
-            if let Some(dev) = &removed.device {
-                let _ = hidhide.uncloak_hid_path(&dev.candidate.device_path);
-            }
-            send_input.release_all();
-            rescan_requested.store(true, Ordering::SeqCst);
         }
         if slots.is_empty() {
             let _ = hidhide.uncloak_owned();
         }
 
-        // FIX #54: Publish 60 Hz UI frames only when window is open; throttle to 0.5 Hz when hidden in tray.
         let publish_interval = if ui_visible.load(Ordering::Relaxed) {
             Duration::from_millis(16)
         } else {
@@ -2142,14 +2409,43 @@ fn run_supervisor_worker(
     if let Some(mut srv) = dsx_server.take() {
         srv.stop();
     }
-    send_input.release_all();
+    for si in &mut slot_send_inputs {
+        si.release_all();
+    }
     for mut s in slots {
-        s.reset_physical_outputs();
+        if let Some(mut io) = s.io.take() {
+            io.shutdown(true);
+        }
         if let Some(mut vp) = s.virtual_pad.take() {
             vp.unplug();
         }
     }
     let _ = hidhide.uncloak_owned();
+    disk_saver.flush_and_stop();
+}
+
+fn enqueue_profiles_save(
+    saver: &DiskSaveWorker,
+    appdata_dir: &Path,
+    profiles: &[ControllerProfile],
+) {
+    let dir = appdata_dir.to_path_buf();
+    let cloned = profiles.to_vec();
+    saver.enqueue(move || {
+        let _ = save_v3_profiles(&dir, &cloned);
+    });
+}
+
+fn enqueue_known_save(
+    saver: &DiskSaveWorker,
+    appdata_dir: &Path,
+    known_map: &BTreeMap<String, KnownControllerRecord>,
+) {
+    let dir = appdata_dir.to_path_buf();
+    let cloned = known_map.clone();
+    saver.enqueue(move || {
+        save_known_controllers(&dir, &cloned);
+    });
 }
 
 #[link(name = "kernel32")]
@@ -2189,6 +2485,13 @@ fn adjust_index_after_delete(cur: usize, deleted: usize, new_len: usize) -> usiz
     } else {
         cur.min(new_len - 1)
     }
+}
+
+/// FIX #23: Allocates the lowest unused controller slot index in `0..MAX_CONTROLLER_SLOTS`.
+fn allocate_free_slot_index(slots: &[ActiveSlot]) -> usize {
+    (0..MAX_CONTROLLER_SLOTS)
+        .find(|&idx| !slots.iter().any(|existing| existing.slot_index == idx))
+        .unwrap_or(slots.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2274,12 +2577,13 @@ fn restore_pre_game_profiles(
     }
 }
 
-fn execute_windows_mic_toggle(
+fn apply_windows_mic_mute_result(
     slots: &mut [ActiveSlot],
     windows_mic_muted: &mut Option<bool>,
     last_system_notice: &mut String,
+    res: Result<bool, String>,
 ) {
-    match toggle_windows_default_mic_mute() {
+    match res {
         Ok(muted) => {
             *windows_mic_muted = Some(muted);
             let led = if muted {
@@ -2337,15 +2641,14 @@ fn sync_single_slot_virtual_pad(
         .cloned()
         .unwrap_or_default();
 
-    if let Some(dev) = &slot.device {
+    if !slot.device_path.is_empty() {
         if prof.auto_cloak_hidhide {
-            let _ = hidhide.cloak_hid_path(&dev.candidate.device_path);
+            let _ = hidhide.cloak_hid_path(&slot.device_path);
         } else {
-            let _ = hidhide.uncloak_hid_path(&dev.candidate.device_path);
+            let _ = hidhide.uncloak_hid_path(&slot.device_path);
         }
     }
 
-    // FIX #28: Re-plug virtual controller automatically if profile switched between Xbox 360 and DS4.
     let current_kind = slot.virtual_pad.as_ref().map(|vp| vp.kind);
     if current_kind != Some(prof.output_target) {
         if let Some(mut old_vp) = slot.virtual_pad.take() {
@@ -2389,6 +2692,8 @@ fn discover_and_promote_slots(
     slots: &mut Vec<ActiveSlot>,
     known_map: &mut BTreeMap<String, KnownControllerRecord>,
     appdata_dir: &Path,
+    disk_saver: &DiskSaveWorker,
+    io_event_tx: &mpsc::Sender<SlotIoEvent>,
     initial_profile_idx: usize,
     profiles: &[ControllerProfile],
     vigem_bus: &mut Option<VigemBusConnection>,
@@ -2402,10 +2707,19 @@ fn discover_and_promote_slots(
                 SonyGamepadDevice::open_best_candidate(api, Some(&slot.mac_address), &empty)
             {
                 if !new_dev.candidate.is_bluetooth {
-                    // FIX #21: Cloak the newly promoted USB HID path immediately if virtual pad is active.
                     let new_usb_path = new_dev.candidate.device_path.clone();
+                    let is_ds_fam = new_dev.candidate.model.is_dualsense_family();
+                    if let Some(mut old_io) = slot.io.take() {
+                        old_io.shutdown(false);
+                    }
                     slot.is_bluetooth = false;
-                    slot.device = Some(new_dev);
+                    slot.is_dualsense_family = is_ds_fam;
+                    slot.device_path = new_usb_path.clone();
+                    slot.io = Some(SlotIoHandle::spawn(
+                        slot.slot_index,
+                        new_dev,
+                        io_event_tx.clone(),
+                    ));
                     slot.transport_hint.clear();
                     if slot.virtual_pad.is_some() {
                         let auto_cloak = profiles
@@ -2428,11 +2742,8 @@ fn discover_and_promote_slots(
 
     let mut claimed_lower: BTreeSet<String> = slots
         .iter()
-        .filter_map(|s| {
-            s.device
-                .as_ref()
-                .map(|d| d.candidate.device_path.to_ascii_lowercase())
-        })
+        .filter(|s| !s.device_path.is_empty())
+        .map(|s| s.device_path.to_ascii_lowercase())
         .collect();
 
     let scan = enumerate_sony_gamepads(api, None, &claimed_lower);
@@ -2469,6 +2780,7 @@ fn discover_and_promote_slots(
             .map(|f| format!("0x{:08X}", f.fw_version))
             .unwrap_or_else(|| "Hidden".to_string());
         let model_name = dev.candidate.model.display_name().to_string();
+        let is_ds_fam = dev.candidate.model.is_dualsense_family();
         let is_bt = dev.candidate.is_bluetooth;
         let pid = dev.candidate.pid;
         let dev_mac = dev.mac_address.clone();
@@ -2508,19 +2820,21 @@ fn discover_and_promote_slots(
                 last_seen_unix_sec: unix_now,
             },
         );
-        save_known_controllers(appdata_dir, known_map);
+        enqueue_known_save(disk_saver, appdata_dir, known_map);
 
-        // FIX #19: Restore remembered profile & active virtual controller when reconnecting.
         let mem_opt = reconnect_memory.get(&id_key).copied();
         let restored_prof_idx = mem_opt
             .map(|m| m.profile_idx.min(profiles.len().saturating_sub(1)))
             .unwrap_or(initial_profile_idx);
 
-        let next_idx = slots.len();
+        let next_idx = allocate_free_slot_index(slots);
+        let io_handle = SlotIoHandle::spawn(next_idx, dev, io_event_tx.clone());
         let mut new_slot = ActiveSlot::new_synthetic_or_hw(
             next_idx,
             id_key,
-            Some(dev),
+            Some(io_handle),
+            dev_hid_path.clone(),
+            is_ds_fam,
             pid,
             model_name,
             nickname,
@@ -2553,8 +2867,7 @@ fn discover_and_promote_slots(
                     }),
                 ) {
                     new_slot.virtual_pad = Some(vp);
-                    new_slot.status_message =
-                        format!("Reconnected & resumed '{}'", prof.name);
+                    new_slot.status_message = format!("Reconnected & resumed '{}'", prof.name);
                 }
             }
         }
@@ -2593,8 +2906,6 @@ fn handle_stick_calibration_step(slot: &mut ActiveSlot, cmd: StickCalibCommand) 
         StickCalibCommand::CommitPermanentNvs {
             second_confirm_checked,
         } => {
-            // FIX #42: Keep permanent NVS flash writes safety-locked until exact padded report lengths
-            // and 0x81/0x83 status checks are hardware-verified on USB.
             if !second_confirm_checked {
                 slot.status_message =
                     "Confirmation switch is off; permanent NVS flash was not touched.".to_string();
@@ -2665,11 +2976,8 @@ fn handle_stick_calibration_step(slot: &mut ActiveSlot, cmd: StickCalibCommand) 
             match ops_res {
                 Ok(ops) => {
                     if !ops.is_empty() {
-                        if let Some(dev) = &slot.device {
-                            if let Err(e) = dev.execute_calibration_ops(&ops) {
-                                slot.status_message = format!("HID feature error: {e}");
-                                return;
-                            }
+                        if let Some(io) = slot.io.as_ref() {
+                            io.send(SlotIoCommand::RunCalibrationOps(ops));
                         }
                     }
                     slot.status_message = format!("Calibration stage -> {:?}", sess.stage);
@@ -2784,22 +3092,28 @@ mod tests {
     use std::net::UdpSocket;
     use auraforge_protocol::dualsense::{TouchFinger, DUALSENSE_PID};
 
-    #[test]
-    fn unslop_honest_untested_grades_and_chord_profile_switch() {
-        let profiles = crate::profiles::build_builtin_v3_profiles();
-        let mut slot = ActiveSlot::new_synthetic_or_hw(
-            0,
-            "02:00:00:00:00:01".to_string(),
+    fn make_test_slot(idx: usize, mac: &str) -> ActiveSlot {
+        ActiveSlot::new_synthetic_or_hw(
+            idx,
+            mac.to_string(),
             None,
+            String::new(),
+            true,
             DUALSENSE_PID,
             "Sony DualSense".to_string(),
             "My BDM-050".to_string(),
             true,
-            "02:00:00:00:00:01".to_string(),
+            mac.to_string(),
             "BDM-050".to_string(),
             "0x0110002A".to_string(),
             0,
-        );
+        )
+    }
+
+    #[test]
+    fn unslop_honest_untested_grades_and_chord_profile_switch() {
+        let profiles = crate::profiles::build_builtin_v3_profiles();
+        let mut slot = make_test_slot(0, "02:00:00:00:00:01");
 
         let snap0 = slot.build_snapshot(&profiles, 0.0);
         assert!(snap0.axes.iter().all(|a| a.grade == DiagnosticGrade::Untested));
@@ -2844,6 +3158,24 @@ mod tests {
     }
 
     #[test]
+    fn free_slot_index_reuse_and_ds4_game_lightbar_passthrough() {
+        let mut slots = vec![
+            make_test_slot(0, "02:00:00:00:00:01"),
+            make_test_slot(2, "02:00:00:00:00:03"),
+        ];
+        // Slot 1 is free, so next controller must reuse 1 instead of colliding with 2 (#23)
+        assert_eq!(allocate_free_slot_index(&slots), 1);
+        slots.push(make_test_slot(1, "02:00:00:00:00:02"));
+        assert_eq!(allocate_free_slot_index(&slots), 3);
+
+        // DS4 game lightbar passthrough forwards GameFeedbackEvent RGB (#53)
+        let mut prof = ControllerProfile::default();
+        prof.lightbar_mode = LightbarMode::Ds4GamePassthrough;
+        slots[0].held_game_ds4_rgb = Some([250, 30, 90]);
+        assert_eq!(slots[0].resolve_lightbar_rgb(&prof, 0, None), [250, 30, 90]);
+    }
+
+    #[test]
     fn lock_free_supervisor_boots_publishes_snapshot_and_shuts_down() {
         let tmp_dir = std::env::temp_dir().join("auraforge_supervisor_unit_test");
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -2885,7 +3217,6 @@ mod tests {
         let udp_port = sup.snapshot().dsx_udp_port;
         assert_ne!(udp_port, 0);
 
-        // 1. Link profile #1 to "eldenring.exe" and simulate foreground window switch
         let mut p1 = sup.snapshot().profiles[1].clone();
         p1.linked_executables = vec!["eldenring.exe".to_string()];
         sup.send_command(EngineCommand::UpdateProfile {
@@ -2897,14 +3228,12 @@ mod tests {
             exe_name: "eldenring.exe".to_string(),
         });
 
-        // 2. Send a live DSX UDP TriggerUpdate packet to the supervisor's bound port
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mod_pkt = r#"{"Instructions":[{"type":"TriggerUpdate","parameters":[0,2,"Weapon"]}]}"#;
         client
             .send_to(mod_pkt.as_bytes(), ("127.0.0.1", udp_port))
             .unwrap();
 
-        // 3. Export an offline QC certificate bundle via EngineCommand
         let qc_dir = tmp_dir.join("reports");
         sup.send_command(EngineCommand::ExportQcCertificate {
             slot: 0,
@@ -2948,7 +3277,6 @@ mod tests {
 
         {
             let mut sup = EngineSupervisor::start_with_appdata_dir(tmp_dir.clone());
-            // 1. Offline SelectProfile + SetAdaptiveTriggers + SetAudioHapticsConfig persist across restart
             sup.send_command(EngineCommand::SelectProfile {
                 slot: 0,
                 profile_idx: 2,
@@ -2964,7 +3292,6 @@ mod tests {
             ah.game_only_process_loopback = false;
             sup.send_command(EngineCommand::SetAudioHapticsConfig(ah));
 
-            // 2. Link profile #3 to "notepad.exe", auto-switch on focus, and auto-restore #2 on focus exit
             let mut p3 = sup.snapshot().profiles[3].clone();
             p3.linked_executables = vec!["notepad.exe".to_string()];
             sup.send_command(EngineCommand::UpdateProfile {
@@ -2985,7 +3312,6 @@ mod tests {
             }
             assert_eq!(sup.snapshot().standby_profile_idx, 3);
 
-            // Focus leaves to explorer.exe -> restores previous profile #2 (#41)
             sup.send_command(EngineCommand::NotifyForegroundProcess {
                 pid: 1111,
                 exe_name: "explorer.exe".to_string(),
@@ -2999,7 +3325,6 @@ mod tests {
             }
             assert_eq!(sup.snapshot().standby_profile_idx, 2);
 
-            // 3. Delete profile #0 -> standby_profile_idx shifts from 2 down to 1 (#27)
             let expected_name = sup.snapshot().profiles[2].name.clone();
             sup.send_command(EngineCommand::DeleteProfile { profile_idx: 0 });
             let deadline3 = Instant::now() + Duration::from_millis(1200);
@@ -3013,7 +3338,6 @@ mod tests {
             sup.shutdown();
         }
 
-        // 4. Restart supervisor on same appdata_dir -> trigger & audio settings reloaded from disk (#25)
         let mut sup2 = EngineSupervisor::start_with_appdata_dir(tmp_dir.clone());
         let snap2 = sup2.snapshot();
         assert_eq!(snap2.profiles[1].l2_effect, TriggerEffect::Rigid);

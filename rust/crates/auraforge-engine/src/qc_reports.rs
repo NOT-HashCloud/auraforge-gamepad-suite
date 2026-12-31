@@ -411,6 +411,7 @@ impl QcCertificate {
             active_profile_name: "Default (Xbox 360)".to_string(),
             gyro_ratchet_engaged: false,
             game_rumble_motors: [0, 0],
+            game_ds4_lightbar_rgb: None,
             stick_calibration_stage: CalibrationStage::Idle,
             status_message: "Waiting for Sony DualSense / Edge / DS4 hardware".to_string(),
         };

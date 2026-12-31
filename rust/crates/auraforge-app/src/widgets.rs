@@ -283,13 +283,90 @@ pub fn metric_tile(
         });
 }
 
-/// Section header with crisp title and muted caption.
+/// FIX #57: Section header always stacks title above a word-wrapped subtitle vertically,
+/// even if called inside a horizontal container.
 pub fn section_header(ui: &mut Ui, pal: Palette, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).strong().size(15.0).color(pal.text_primary));
-    if !subtitle.is_empty() {
-        ui.label(RichText::new(subtitle).size(12.0).color(pal.text_secondary));
+    ui.vertical(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(title)
+                    .strong()
+                    .size(15.0)
+                    .color(pal.text_primary),
+            )
+            .wrap(),
+        );
+        if !subtitle.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(subtitle)
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+        }
+        ui.add_space(6.0);
+    });
+}
+
+/// FIX #57: Card header row with right-aligned action buttons. Measures the buttons on the
+/// right first and allocates the exact remaining width on the left (or stacks buttons below
+/// on narrow windows) so header text never slides under buttons at any width or UI scale.
+pub fn section_header_with_actions(
+    ui: &mut Ui,
+    pal: Palette,
+    title: &str,
+    subtitle: &str,
+    min_inline_width: f32,
+    add_actions: impl FnOnce(&mut Ui),
+) -> (Rect, Rect) {
+    let btn_font_sz = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Button)
+        .map(|f| f.size)
+        .unwrap_or(13.0);
+    let scale = (btn_font_sz / 13.0).clamp(0.85, 1.45);
+    let total_w = ui.available_width();
+
+    if total_w >= min_inline_width * scale {
+        let mut text_rect = Rect::NOTHING;
+        let mut actions_rect = Rect::NOTHING;
+        ui.horizontal_top(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                let right_edge = ui.max_rect().max.x;
+                add_actions(ui);
+                let rem_rect = ui.available_rect_before_wrap();
+                let actions_left = (rem_rect.max.x + ui.spacing().item_spacing.x).min(right_edge);
+                actions_rect = Rect::from_min_max(
+                    Pos2::new(actions_left, rem_rect.min.y),
+                    Pos2::new(right_edge, rem_rect.min.y + 32.0 * scale),
+                );
+
+                let left_w = rem_rect.width().max(120.0);
+                let left_resp = ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 32.0 * scale),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(left_w);
+                        section_header(ui, pal, title, subtitle);
+                    },
+                );
+                text_rect = left_resp.response.rect;
+            });
+        });
+        (text_rect, actions_rect)
+    } else {
+        let text_resp = ui.vertical(|ui| {
+            section_header(ui, pal, title, subtitle);
+        });
+        let act_resp = ui.horizontal_wrapped(|ui| {
+            add_actions(ui);
+        });
+        ui.add_space(6.0);
+        (text_resp.response.rect, act_resp.response.rect)
     }
-    ui.add_space(6.0);
 }
 
 /// Unified segmented pill selector replacing rows of loose buttons.
@@ -326,4 +403,76 @@ pub fn segmented_control<T: Copy + PartialEq>(
             });
         });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{build_palette, card_frame, well_frame, UiThemeConfig};
+
+    #[test]
+    fn section_header_with_actions_never_overlaps_text_and_buttons() {
+        let ctx = egui::Context::default();
+        let pal = build_palette(&UiThemeConfig::default());
+
+        for panel_w in [500.0_f32, 820.0_f32, 1240.0_f32] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(panel_w, 500.0)));
+            let mut text_rect = Rect::NOTHING;
+            let mut fix_btn_rect = Rect::NOTHING;
+            let mut scan_btn_rect = Rect::NOTHING;
+            let mut below_rect = Rect::NOTHING;
+
+            let mut full_output = ctx.run_ui(raw, |root_ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        card_frame(pal).show(ui, |ui| {
+                            let (tr, _ar) = section_header_with_actions(
+                                ui,
+                                pal,
+                                "USB Audio Topology Doctor",
+                                "Detects 2-channel Stereo collapse & restores PC speakers when DualSense hijacks default audio.",
+                                560.0,
+                                |ui| {
+                                    fix_btn_rect =
+                                        primary_button(ui, pal, "1-Click Audio Doctor Fix").rect;
+                                    scan_btn_rect = ui.button("Re-Scan Audio").rect;
+                                },
+                            );
+                            text_rect = tr;
+                            below_rect = well_frame(pal)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label("No DualSense USB Audio endpoint detected.");
+                                })
+                                .response
+                                .rect;
+                        });
+                    });
+                });
+            });
+            // Clear headless font-atlas delta so epaint 0.38.1 Drop check is satisfied.
+            full_output.textures_delta.clear();
+
+            assert!(
+                !text_rect.intersects(fix_btn_rect),
+                "Header text {text_rect:?} overlapped primary button {fix_btn_rect:?} at width {panel_w}"
+            );
+            assert!(
+                !text_rect.intersects(scan_btn_rect),
+                "Header text {text_rect:?} overlapped secondary button {scan_btn_rect:?} at width {panel_w}"
+            );
+            assert!(
+                (text_rect.min.x - below_rect.min.x).abs() < 2.0,
+                "Header text min.x ({}) drifted from card left ({}) at width {panel_w}",
+                text_rect.min.x,
+                below_rect.min.x
+            );
+            assert!(
+                below_rect.min.y >= text_rect.max.y - 0.5
+                    && below_rect.min.y >= fix_btn_rect.max.y - 0.5,
+                "Status box below {below_rect:?} overlapped header {text_rect:?} or button {fix_btn_rect:?} at width {panel_w}"
+            );
+        }
+    }
 }	
