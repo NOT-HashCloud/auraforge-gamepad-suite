@@ -118,6 +118,8 @@ impl UnifiedPadInput {
         u.set_pressed(PhysicalButton::Ps, b.ps);
         u.set_pressed(PhysicalButton::TouchClick, b.touch_click);
         u.set_pressed(PhysicalButton::MicMute, b.mic_mute);
+        u.set_pressed(PhysicalButton::L2, frame.l2_u8 > 30 || b.l2_digital);
+        u.set_pressed(PhysicalButton::R2, frame.r2_u8 > 30 || b.r2_digital);
         u.set_pressed(PhysicalButton::EdgeFnLeft, b.edge_fn_left);
         u.set_pressed(PhysicalButton::EdgeFnRight, b.edge_fn_right);
         u.set_pressed(PhysicalButton::EdgePaddleLeft, b.edge_paddle_left);
@@ -168,6 +170,8 @@ impl UnifiedPadInput {
         u.set_pressed(PhysicalButton::DRight, b.dpad_right);
         u.set_pressed(PhysicalButton::Share, b.share);
         u.set_pressed(PhysicalButton::Options, b.options);
+        u.set_pressed(PhysicalButton::L2, frame.l2_u8 > 30 || b.l2_digital);
+        u.set_pressed(PhysicalButton::R2, frame.r2_u8 > 30 || b.r2_digital);
         u.set_pressed(PhysicalButton::Ps, b.ps);
         u.set_pressed(PhysicalButton::TouchClick, b.touch_click);
         u
@@ -215,6 +219,7 @@ pub struct ProfileMapper {
     prev_pressed_mask: u32,
     toggle_latches: BTreeSet<PhysicalButton>,
     cycle_indices: BTreeMap<PhysicalButton, usize>,
+    chord_suppressed_latch: BTreeSet<PhysicalButton>,
     // Flick Stick state
     flick_engaged: bool,
     flick_last_angle_rad: f64,
@@ -260,11 +265,11 @@ impl ProfileMapper {
         let mut eff_input = *input;
         let l2_remapped = profile.get_binding(PhysicalButton::L2).is_some();
         let r2_remapped = profile.get_binding(PhysicalButton::R2).is_some();
-        if l2_remapped && shaped_l2 > 0.35 {
-            eff_input.set_pressed(PhysicalButton::L2, true);
+        if l2_remapped {
+            eff_input.set_pressed(PhysicalButton::L2, shaped_l2 > 0.35);
         }
-        if r2_remapped && shaped_r2 > 0.35 {
-            eff_input.set_pressed(PhysicalButton::R2, true);
+        if r2_remapped {
+            eff_input.set_pressed(PhysicalButton::R2, shaped_r2 > 0.35);
         }
 
         // 2. Shape Left & Right Analog Sticks
@@ -290,7 +295,12 @@ impl ProfileMapper {
             }
         }
 
-        let mut suppressed_buttons = BTreeSet::new();
+        // FIX #52: Keep chord-involved buttons suppressed until physically released so releasing PS/Share
+        // slightly before D-Pad never leaks a stray D-Pad press into the active game.
+        self.chord_suppressed_latch
+            .retain(|&btn| eff_input.is_pressed(btn));
+        let mut suppressed_buttons = self.chord_suppressed_latch.clone();
+
         if profile.ps_chord_shortcuts && eff_input.is_pressed(PhysicalButton::Ps) {
             let mut chord_used = false;
             if is_rising(PhysicalButton::DRight) {
@@ -343,6 +353,12 @@ impl ProfileMapper {
             }
         }
 
+        for &s_btn in &suppressed_buttons {
+            if eff_input.is_pressed(s_btn) {
+                self.chord_suppressed_latch.insert(s_btn);
+            }
+        }
+
         // 4. Resolve All 23 Physical Buttons + Modifiers (`Hold`, `Toggle`, `Turbo`, `Cycle`)
         let mut active_virtual_buttons = BTreeSet::new();
         let mut mouse_left_down = false;
@@ -384,20 +400,14 @@ impl ProfileMapper {
                     if sequence.is_empty() {
                         (false, RemapTarget::Disabled)
                     } else {
+                        let len = sequence.len();
                         if rising {
                             let idx = self.cycle_indices.entry(btn).or_insert(0);
-                            let cur = sequence[*idx % sequence.len()].clone();
-                            *idx = (*idx + 1) % sequence.len();
-                            // Store chosen target for duration of hold by keeping previous index offset
-                            let _ = cur;
+                            *idx = (*idx + 1) % len;
                         }
-                        let cur_idx = self
-                            .cycle_indices
-                            .get(&btn)
-                            .copied()
-                            .unwrap_or(0)
-                            .wrapping_sub(1)
-                            % sequence.len();
+                        // FIX #35: Modular `(next_idx + len - 1) % len` avoids `usize::MAX % 3 == 0` skipping item 3.
+                        let next_idx = self.cycle_indices.get(&btn).copied().unwrap_or(0) % len;
+                        let cur_idx = (next_idx + len - 1) % len;
                         (phys_down, sequence[cur_idx].clone())
                     }
                 }
@@ -965,5 +975,66 @@ mod tests {
         assert_eq!(o_chord.chord_events, vec![EngineChordEvent::NextProfile]);
         assert!(!o_chord.active_virtual_buttons.contains(&PhysicalButton::Ps));
         assert!(!o_chord.active_virtual_buttons.contains(&PhysicalButton::DRight));
+
+        // FIX #52: Releasing PS while still holding DRight must NOT leak DRight to the game
+        let mut c2 = blank_input(0.116);
+        c2.set_pressed(PhysicalButton::DRight, true);
+        let o_held = mapper.process_frame(&c2, &prof);
+        assert!(!o_held.active_virtual_buttons.contains(&PhysicalButton::DRight));
+
+        // Once DRight is released and pressed normally again, DRight passes through
+        let _ = mapper.process_frame(&blank_input(0.132), &prof);
+        let mut c4 = blank_input(0.148);
+        c4.set_pressed(PhysicalButton::DRight, true);
+        let o_normal = mapper.process_frame(&c4, &prof);
+        assert!(o_normal.active_virtual_buttons.contains(&PhysicalButton::DRight));
+    }
+
+    #[test]
+    fn three_action_cycle_hits_every_step_and_l2_r2_set_press_bits() {
+        let mut prof = ControllerProfile::default();
+        prof.set_binding(
+            PhysicalButton::EdgeFnRight,
+            Some(ButtonBinding {
+                target: RemapTarget::Passthrough,
+                modifier: BindingModifier::Cycle {
+                    sequence: vec![
+                        RemapTarget::Keyboard(KeyTarget::E),
+                        RemapTarget::Keyboard(KeyTarget::R),
+                        RemapTarget::Keyboard(KeyTarget::F),
+                    ],
+                },
+            }),
+        );
+
+        let mut mapper = ProfileMapper::new();
+        let expected = [KeyTarget::E, KeyTarget::R, KeyTarget::F, KeyTarget::E];
+        for (i, &exp_key) in expected.iter().enumerate() {
+            let t = (i as f64) * 0.040 + 0.010;
+            let mut down = blank_input(t);
+            down.set_pressed(PhysicalButton::EdgeFnRight, true);
+            let out = mapper.process_frame(&down, &prof);
+            assert!(
+                out.desired_held_keys.contains(&exp_key),
+                "Cycle press {} expected {:?}, got {:?}",
+                i + 1,
+                exp_key,
+                out.desired_held_keys
+            );
+            let _ = mapper.process_frame(&blank_input(t + 0.020), &prof);
+        }
+
+        // Verify L2/R2 analog pull sets digital press bits for diagnostics & QC
+        let cal = auraforge_protocol::dualsense::ImuCalibration::default();
+        let mut pkt = [0u8; 64];
+        pkt[0] = 0x01;
+        pkt[1..5].copy_from_slice(&[128, 128, 128, 128]);
+        pkt[5] = 200; // L2
+        pkt[6] = 220; // R2
+        let ds_frame =
+            auraforge_protocol::dualsense::parse_dualsense_input(&pkt, false, false, &cal).unwrap();
+        let u = UnifiedPadInput::from_dualsense(&ds_frame, 1.0, Some(0.004));
+        assert!(u.is_pressed(PhysicalButton::L2));
+        assert!(u.is_pressed(PhysicalButton::R2));
     }
 }

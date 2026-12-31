@@ -400,41 +400,78 @@ impl TriggerEffect {
         }
     }
 
-    /// Translates DSX v2 / v3 UDP `TriggerUpdate` numeric mode IDs & parameter arrays.
+    /// FIX #49: Translates official Paliverse DSX v2 / v3.1 UDP `TriggerMode` IDs `0..=21`
+    /// and `CustomTriggerValue` (`12`) sub-modes into valid DualSense hardware opcodes.
     pub fn from_dsx_udp(mode_id: u8, params: &[u8]) -> Self {
         let p = |idx: usize, default: u8| params.get(idx).copied().unwrap_or(default);
         match mode_id {
-            0 => TriggerEffect::Off,
-            1 => TriggerEffect::Rigid,
-            2 => TriggerEffect::Pulse,
-            3 | 4 | 5 => TriggerEffect::Resistance {
-                start_pos: p(0, 24),
-                force: p(1, 220),
+            0 => TriggerEffect::Off, // Normal
+            1 => TriggerEffect::Section {
+                // GameCube half-press wall + click
+                start_pos: 144,
+                end_pos: 168,
+                force: 255,
             },
-            6 => TriggerEffect::Choppy,
-            7 => TriggerEffect::Soft,
-            8 => TriggerEffect::Medium,
-            9 | 10 => TriggerEffect::Strong,
-            11 => TriggerEffect::Vibrate {
-                start_zone: 2,
-                amplitude: p(0, 6).clamp(1, 8),
-                frequency_hz: p(1, 30).max(1),
+            2 | 3 => TriggerEffect::Soft, // VerySoft / Soft
+            4 | 5 => TriggerEffect::Strong, // Hard / VeryHard
+            6 | 7 => TriggerEffect::Rigid, // Hardest / Rigid
+            8 => TriggerEffect::Vibrate {
+                // VibrateTrigger (custom frequency at params[0])
+                start_zone: 1,
+                amplitude: 8,
+                frequency_hz: p(0, 36).max(1),
             },
+            9 => TriggerEffect::Choppy,
+            10 => TriggerEffect::Medium,
+            11 => TriggerEffect::Pulse, // VibrateTriggerPulse
             12 => {
-                let mut raw = [0u8; 11];
-                for (dst, src) in raw.iter_mut().zip(params.iter().copied()) {
-                    *dst = src;
-                }
-                if raw[0] == 0 {
-                    TRIGGER_OFF_BYTES_EFFECT
-                } else {
+                // CustomTriggerValue: either raw DualSense opcode (0x21..=0x26) or DSX sub-mode (0..=16)
+                let sub = p(0, 0);
+                if matches!(sub, 0x21 | 0x22 | 0x25 | 0x26) {
+                    let mut raw = [0u8; 11];
+                    for (dst, src) in raw.iter_mut().zip(params.iter().copied()) {
+                        *dst = src;
+                    }
                     TriggerEffect::RawCustom { bytes: raw }
+                } else {
+                    match sub {
+                        0 => TriggerEffect::Off,
+                        1 | 2 => TriggerEffect::Resistance {
+                            start_pos: p(1, 0),
+                            force: p(2, 255).max(1),
+                        },
+                        3 | 4 => TriggerEffect::Section {
+                            start_pos: p(1, 64),
+                            end_pos: p(2, 192),
+                            force: p(3, 255).max(1),
+                        },
+                        5..=16 => {
+                            let freq = p(1, 0);
+                            if freq > 0 {
+                                TriggerEffect::Vibrate {
+                                    start_zone: (p(2, 36) / 28).min(8),
+                                    amplitude: 8,
+                                    frequency_hz: freq,
+                                }
+                            } else {
+                                TriggerEffect::Pulse
+                            }
+                        }
+                        _ => TriggerEffect::Off,
+                    }
                 }
             }
-            13 => TriggerEffect::Resistance {
-                start_pos: p(0, 36),
-                force: p(1, 200),
-            },
+            13 => {
+                let raw_s = p(0, 1);
+                let start_pos = if raw_s <= 9 { raw_s * 28 } else { raw_s };
+                let raw_f = p(1, 8);
+                let force = if raw_f <= 8 {
+                    ((raw_f.max(1) as u16 * 255) / 8) as u8
+                } else {
+                    raw_f
+                };
+                TriggerEffect::Resistance { start_pos, force }
+            }
             14 => TriggerEffect::Bow {
                 start_zone: p(0, 1),
                 end_zone: p(1, 7),
@@ -461,11 +498,20 @@ impl TriggerEffect {
                 period_tenths: p(5, 0),
             },
             19 => {
-                let mut zones = [0u8; 10];
-                for (i, slot) in zones.iter_mut().enumerate() {
-                    *slot = p(i, 0).min(8);
+                if params.len() <= 2 {
+                    // DSX VIBRATE_TRIGGER_10Hz
+                    TriggerEffect::Vibrate {
+                        start_zone: 1,
+                        amplitude: 8,
+                        frequency_hz: 10,
+                    }
+                } else {
+                    let mut zones = [0u8; 10];
+                    for (i, slot) in zones.iter_mut().enumerate() {
+                        *slot = p(i, 0).min(8);
+                    }
+                    TriggerEffect::MultiplePositionFeedback { zones }
                 }
-                TriggerEffect::MultiplePositionFeedback { zones }
             }
             20 => TriggerEffect::SlopeFeedback {
                 start_zone: p(0, 1),
@@ -488,8 +534,6 @@ impl TriggerEffect {
         }
     }
 }
-
-const TRIGGER_OFF_BYTES_EFFECT: TriggerEffect = TriggerEffect::Off;
 
 /// Converts a game rumble motor byte (`0..=255`) into a dynamic Adaptive Trigger vibration effect.
 pub fn rumble_to_trigger_effect(motor_u8: u8, start_zone: u8) -> TriggerEffect {

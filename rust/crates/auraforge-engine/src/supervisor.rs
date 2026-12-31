@@ -1428,6 +1428,7 @@ fn run_supervisor_worker(
     let start_clock = Instant::now();
     let mut active_slot_idx: usize = 0;
     let mut standby_profile_idx: usize = 0;
+    let mut reconnect_memory: BTreeMap<String, ReconnectSlotState> = BTreeMap::new();
     let mut standby_pre_game_profile_idx: Option<usize> = None;
     let mut active_game_pid: u32 = 0;
     let mut watched_live_game_pid: Option<u32> = None;
@@ -1540,9 +1541,19 @@ fn run_supervisor_worker(
                             if let Some(mut vp) = s.virtual_pad.take() {
                                 vp.unplug();
                             }
-                            let _ = hidhide.uncloak_owned();
+                            // FIX #20: Uncloak only this controller's HID path instead of all pads.
+                            if let Some(dev) = &s.device {
+                                let _ = hidhide.uncloak_hid_path(&dev.candidate.device_path);
+                            }
                             send_input.release_all();
                             s.reset_physical_outputs();
+                            reconnect_memory.insert(
+                                s.id_key.clone(),
+                                ReconnectSlotState {
+                                    profile_idx: s.profile_idx,
+                                    virtual_pad_active: false,
+                                },
+                            );
                             s.status_message = "Virtual controller stopped".to_string();
                         } else if let Some(bus) = &vigem_bus {
                             if let Some(mut vp) = s.virtual_pad.take() {
@@ -1565,6 +1576,13 @@ fn run_supervisor_worker(
                             ) {
                                 Ok(vp) => {
                                     s.virtual_pad = Some(vp);
+                                    reconnect_memory.insert(
+                                        s.id_key.clone(),
+                                        ReconnectSlotState {
+                                            profile_idx: s.profile_idx,
+                                            virtual_pad_active: true,
+                                        },
+                                    );
                                     s.status_message = format!("Running '{}'", prof.name);
                                 }
                                 Err(e) => {
@@ -1883,6 +1901,14 @@ fn run_supervisor_worker(
         }
 
         if commands_processed {
+            // FIX #28 & #19: Hot-switch X360 <-> DS4 virtual target or HidHide cloak if active profile changed.
+            sync_running_virtual_pads(
+                &mut slots,
+                &profiles,
+                &mut vigem_bus,
+                &mut hidhide,
+                &mut reconnect_memory,
+            );
             last_ui_publish = Instant::now();
             publish_ui_snapshot(
                 &snapshot_swap,
@@ -1930,6 +1956,10 @@ fn run_supervisor_worker(
                     &mut known_map,
                     &appdata_dir,
                     init_prof,
+                    &profiles,
+                    &mut vigem_bus,
+                    &mut hidhide,
+                    &reconnect_memory,
                 );
             }
         }
@@ -1971,9 +2001,11 @@ fn run_supervisor_worker(
                 None => continue,
             };
 
+            let prev_prof_idx = slot.profile_idx;
             match read_res {
                 Ok(GamepadReadOutcome::Timeout)
-                | Ok(GamepadReadOutcome::WokeBluetoothExtendedMode) => {}
+                | Ok(GamepadReadOutcome::WokeBluetoothExtendedMode)
+                | Ok(GamepadReadOutcome::DroppedCorruptPacket) => {}
                 Ok(GamepadReadOutcome::DualSense {
                     frame,
                     clock_jitter,
@@ -1997,11 +2029,14 @@ fn run_supervisor_worker(
                         b16_toggle_requested = true;
                     }
                 }
-                Ok(GamepadReadOutcome::DualShock4 { frame }) => {
+                Ok(GamepadReadOutcome::DualShock4 {
+                    frame,
+                    sensor_dt_sec,
+                }) => {
                     slot.is_bluetooth = frame.is_bluetooth;
                     slot.battery_pct = frame.battery_pct;
                     slot.battery_state = format!("{:?}", frame.battery_state);
-                    let unified = UnifiedPadInput::from_ds4(&frame, now_sec, None);
+                    let unified = UnifiedPadInput::from_ds4(&frame, now_sec, sensor_dt_sec);
                     if slot.ingest_unified_frame(
                         &unified,
                         None,
@@ -2018,6 +2053,15 @@ fn run_supervisor_worker(
                     disconnected_indices.push(vec_idx);
                 }
             }
+            if slot.profile_idx != prev_prof_idx {
+                sync_single_slot_virtual_pad(
+                    slot,
+                    &profiles,
+                    &mut vigem_bus,
+                    &mut hidhide,
+                    &mut reconnect_memory,
+                );
+            }
         }
 
         if b16_toggle_requested {
@@ -2026,8 +2070,21 @@ fn run_supervisor_worker(
 
         for idx in disconnected_indices.into_iter().rev() {
             let mut removed = slots.remove(idx);
+            let was_running = removed.virtual_pad.is_some();
+            // FIX #19: Remember profile & virtual-pad active state across short disconnects.
+            reconnect_memory.insert(
+                removed.id_key.clone(),
+                ReconnectSlotState {
+                    profile_idx: removed.profile_idx,
+                    virtual_pad_active: was_running,
+                },
+            );
             if let Some(mut vp) = removed.virtual_pad.take() {
                 vp.unplug();
+            }
+            // FIX #20: Uncloak only the disconnected pad's path so remaining pads stay hidden.
+            if let Some(dev) = &removed.device {
+                let _ = hidhide.uncloak_hid_path(&dev.candidate.device_path);
             }
             send_input.release_all();
             rescan_requested.store(true, Ordering::SeqCst);
@@ -2250,12 +2307,93 @@ fn execute_windows_mic_toggle(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReconnectSlotState {
+    profile_idx: usize,
+    virtual_pad_active: bool,
+}
+
+fn sync_single_slot_virtual_pad(
+    slot: &mut ActiveSlot,
+    profiles: &[ControllerProfile],
+    vigem_bus: &mut Option<VigemBusConnection>,
+    hidhide: &mut HidHideController,
+    reconnect_memory: &mut BTreeMap<String, ReconnectSlotState>,
+) {
+    let is_active = slot.virtual_pad.is_some();
+    reconnect_memory.insert(
+        slot.id_key.clone(),
+        ReconnectSlotState {
+            profile_idx: slot.profile_idx,
+            virtual_pad_active: is_active,
+        },
+    );
+    if !is_active {
+        return;
+    }
+
+    let prof = profiles
+        .get(slot.profile_idx)
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(dev) = &slot.device {
+        if prof.auto_cloak_hidhide {
+            let _ = hidhide.cloak_hid_path(&dev.candidate.device_path);
+        } else {
+            let _ = hidhide.uncloak_hid_path(&dev.candidate.device_path);
+        }
+    }
+
+    // FIX #28: Re-plug virtual controller automatically if profile switched between Xbox 360 and DS4.
+    let current_kind = slot.virtual_pad.as_ref().map(|vp| vp.kind);
+    if current_kind != Some(prof.output_target) {
+        if let Some(mut old_vp) = slot.virtual_pad.take() {
+            old_vp.unplug();
+        }
+        if vigem_bus.is_none() {
+            *vigem_bus = VigemBusConnection::connect().ok();
+        }
+        if let Some(bus) = vigem_bus.as_ref() {
+            let inbox = Arc::clone(&slot.feedback_inbox);
+            if let Ok(new_vp) = bus.plugin_target(
+                prof.output_target,
+                Some(move |ev: GameFeedbackEvent| {
+                    if let Ok(mut slot_box) = inbox.lock() {
+                        *slot_box = Some(ev);
+                    }
+                }),
+            ) {
+                slot.virtual_pad = Some(new_vp);
+                slot.status_message = format!("Switched virtual output -> '{}'", prof.name);
+            }
+        }
+    }
+}
+
+fn sync_running_virtual_pads(
+    slots: &mut [ActiveSlot],
+    profiles: &[ControllerProfile],
+    vigem_bus: &mut Option<VigemBusConnection>,
+    hidhide: &mut HidHideController,
+    reconnect_memory: &mut BTreeMap<String, ReconnectSlotState>,
+) {
+    for slot in slots.iter_mut() {
+        sync_single_slot_virtual_pad(slot, profiles, vigem_bus, hidhide, reconnect_memory);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn discover_and_promote_slots(
     api: &HidApi,
     slots: &mut Vec<ActiveSlot>,
     known_map: &mut BTreeMap<String, KnownControllerRecord>,
     appdata_dir: &Path,
     initial_profile_idx: usize,
+    profiles: &[ControllerProfile],
+    vigem_bus: &mut Option<VigemBusConnection>,
+    hidhide: &mut HidHideController,
+    reconnect_memory: &BTreeMap<String, ReconnectSlotState>,
 ) {
     for slot in slots.iter_mut() {
         if slot.is_bluetooth && has_active_usb_candidate(api, Some(&slot.mac_address)) {
@@ -2264,9 +2402,20 @@ fn discover_and_promote_slots(
                 SonyGamepadDevice::open_best_candidate(api, Some(&slot.mac_address), &empty)
             {
                 if !new_dev.candidate.is_bluetooth {
+                    // FIX #21: Cloak the newly promoted USB HID path immediately if virtual pad is active.
+                    let new_usb_path = new_dev.candidate.device_path.clone();
                     slot.is_bluetooth = false;
                     slot.device = Some(new_dev);
                     slot.transport_hint.clear();
+                    if slot.virtual_pad.is_some() {
+                        let auto_cloak = profiles
+                            .get(slot.profile_idx)
+                            .map(|p| p.auto_cloak_hidhide)
+                            .unwrap_or(false);
+                        if auto_cloak {
+                            let _ = hidhide.cloak_hid_path(&new_usb_path);
+                        }
+                    }
                     slot.status_message = "Hot-upgraded from Bluetooth to wired USB".to_string();
                 }
             }
@@ -2323,6 +2472,7 @@ fn discover_and_promote_slots(
         let is_bt = dev.candidate.is_bluetooth;
         let pid = dev.candidate.pid;
         let dev_mac = dev.mac_address.clone();
+        let dev_hid_path = dev.candidate.device_path.clone();
 
         let unix_now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2360,8 +2510,14 @@ fn discover_and_promote_slots(
         );
         save_known_controllers(appdata_dir, known_map);
 
+        // FIX #19: Restore remembered profile & active virtual controller when reconnecting.
+        let mem_opt = reconnect_memory.get(&id_key).copied();
+        let restored_prof_idx = mem_opt
+            .map(|m| m.profile_idx.min(profiles.len().saturating_sub(1)))
+            .unwrap_or(initial_profile_idx);
+
         let next_idx = slots.len();
-        slots.push(ActiveSlot::new_synthetic_or_hw(
+        let mut new_slot = ActiveSlot::new_synthetic_or_hw(
             next_idx,
             id_key,
             Some(dev),
@@ -2372,8 +2528,38 @@ fn discover_and_promote_slots(
             dev_mac,
             board_rev,
             fw_str,
-            initial_profile_idx,
-        ));
+            restored_prof_idx,
+        );
+
+        if mem_opt.map(|m| m.virtual_pad_active).unwrap_or(false) {
+            if vigem_bus.is_none() {
+                *vigem_bus = VigemBusConnection::connect().ok();
+            }
+            if let Some(bus) = vigem_bus.as_ref() {
+                let prof = profiles
+                    .get(restored_prof_idx)
+                    .cloned()
+                    .unwrap_or_default();
+                if prof.auto_cloak_hidhide {
+                    let _ = hidhide.cloak_hid_path(&dev_hid_path);
+                }
+                let inbox = Arc::clone(&new_slot.feedback_inbox);
+                if let Ok(vp) = bus.plugin_target(
+                    prof.output_target,
+                    Some(move |ev: GameFeedbackEvent| {
+                        if let Ok(mut slot_box) = inbox.lock() {
+                            *slot_box = Some(ev);
+                        }
+                    }),
+                ) {
+                    new_slot.virtual_pad = Some(vp);
+                    new_slot.status_message =
+                        format!("Reconnected & resumed '{}'", prof.name);
+                }
+            }
+        }
+
+        slots.push(new_slot);
     }
 }
 

@@ -156,6 +156,43 @@ impl HidHideController {
         Ok(instance_id)
     }
 
+    /// FIX #20: Surgically uncloaks a single controller's HID path while leaving other active pads cloaked.
+    pub fn uncloak_hid_path(&mut self, hid_device_path: &str) -> Result<(), HidHideError> {
+        let instance_id = hid_path_to_instance_id(hid_device_path);
+        if instance_id.is_empty() {
+            return Ok(());
+        }
+        self.owned_instances
+            .retain(|existing| !existing.eq_ignore_ascii_case(&instance_id));
+        let all_owned_cleared = self.owned_instances.is_empty();
+        let was_active = self.was_active_before.unwrap_or(false);
+
+        let res = with_hidhide_handle(|h| {
+            let current = get_multi_sz_list(h, IOCTL_HIDHIDE_GET_BLACKLIST)?;
+            let remaining: Vec<String> = current
+                .into_iter()
+                .filter(|item| !item.eq_ignore_ascii_case(&instance_id))
+                .collect();
+            set_multi_sz_list(h, IOCTL_HIDHIDE_SET_BLACKLIST, &remaining)?;
+            if all_owned_cleared && remaining.is_empty() && !was_active {
+                set_active_flag(h, false)?;
+            }
+            Ok(())
+        });
+
+        if res.is_ok() {
+            if all_owned_cleared {
+                self.was_active_before = None;
+                self.clear_state_file();
+                self.last_status = "Uncloaked AURAForge devices".to_string();
+            } else {
+                self.persist_state();
+                self.last_status = format!("Uncloaked ({instance_id})");
+            }
+        }
+        res
+    }
+
     /// Removes ONLY the instance IDs cloaked by AURAForge, leaving other user rules intact (Watch-List W7 fix).
     pub fn uncloak_owned(&mut self) -> Result<(), HidHideError> {
         if self.owned_instances.is_empty() {
@@ -317,7 +354,7 @@ pub fn win32_path_to_nt_device_path(path: &Path) -> Result<String, HidHideError>
     }
 
     let drive = &stripped[..2]; // e.g. "C:"
-    let rest = &stripped[2..]; // e.g. "\Users\FK\..."
+    let rest = &stripped[2..]; // e.g. "\Apps\AURAForge\..."
     let drive_w = to_wide_null(drive);
     let mut target_buf = vec![0u16; 1024];
     let chars = unsafe {

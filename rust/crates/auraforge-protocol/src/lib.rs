@@ -232,11 +232,37 @@ mod tests {
         assert_eq!(mg[0], 0x26);
         assert_eq!(mg[9], 24);
 
-        // Verify DSX UDP mode IDs (e.g. 16 = Weapon, 18 = MachineGun, 20 = SlopeFeedback)
-        let udp_weapon = TriggerEffect::from_dsx_udp(16, &[2, 6, 8]);
-        assert_eq!(udp_weapon.mode_name(), "Weapon");
-        let udp_slope = TriggerEffect::from_dsx_udp(20, &[1, 9, 2, 8]);
-        assert_eq!(udp_slope.mode_name(), "SlopeFeedback");
+        // FIX #49: Verify official Paliverse DSX UDP TriggerMode IDs 0..=21 & CustomTriggerValue sub-modes
+        assert_eq!(TriggerEffect::from_dsx_udp(0, &[]), TriggerEffect::Off);
+        assert_eq!(TriggerEffect::from_dsx_udp(1, &[]).mode_name(), "Section"); // GameCube
+        assert_eq!(TriggerEffect::from_dsx_udp(2, &[]).mode_name(), "Soft"); // VerySoft
+        assert_eq!(TriggerEffect::from_dsx_udp(3, &[]).mode_name(), "Soft"); // Soft
+        assert_eq!(TriggerEffect::from_dsx_udp(4, &[]).mode_name(), "Strong"); // Hard
+        assert_eq!(TriggerEffect::from_dsx_udp(6, &[]).mode_name(), "Rigid"); // Hardest
+        assert_eq!(TriggerEffect::from_dsx_udp(7, &[]).mode_name(), "Rigid"); // Rigid
+        assert_eq!(TriggerEffect::from_dsx_udp(8, &[30]).mode_name(), "Vibrate"); // VibrateTrigger
+        assert_eq!(TriggerEffect::from_dsx_udp(9, &[]).mode_name(), "Choppy");
+        assert_eq!(TriggerEffect::from_dsx_udp(10, &[]).mode_name(), "Medium");
+        assert_eq!(TriggerEffect::from_dsx_udp(11, &[]).mode_name(), "Pulse");
+        assert_eq!(TriggerEffect::from_dsx_udp(16, &[2, 6, 8]).mode_name(), "Weapon");
+        assert_eq!(TriggerEffect::from_dsx_udp(18, &[2, 8, 8, 0, 24, 0]).mode_name(), "MachineGun");
+        assert_eq!(TriggerEffect::from_dsx_udp(20, &[1, 9, 2, 8]).mode_name(), "SlopeFeedback");
+        for mode_id in 0..=21u8 {
+            let b = TriggerEffect::from_dsx_udp(mode_id, &[2, 7, 8, 6, 20, 0]).encode(TriggerIntensity::Full);
+            assert!(
+                matches!(b[0], 0x01 | 0x02 | 0x05 | 0x21 | 0x22 | 0x25 | 0x26),
+                "DSX mode {mode_id} produced invalid DualSense opcode 0x{:02X}",
+                b[0]
+            );
+        }
+        for sub in 0..=16u8 {
+            let b = TriggerEffect::from_dsx_udp(12, &[sub, 32, 180, 220]).encode(TriggerIntensity::Full);
+            assert!(
+                matches!(b[0], 0x01 | 0x02 | 0x05 | 0x21 | 0x22 | 0x25 | 0x26),
+                "DSX CustomTriggerValue sub-mode {sub} produced invalid opcode 0x{:02X}",
+                b[0]
+            );
+        }
 
         assert_eq!(rumble_to_trigger_effect(0, 2), TriggerEffect::Off);
         assert_eq!(rumble_to_trigger_effect(200, 2).mode_name(), "Vibrate");
@@ -299,9 +325,9 @@ mod tests {
         assert!((sample.sensor_dt_ms - 4.0).abs() < 1e-6);
         assert!((sample.transport_jitter_ms - 1.5).abs() < 1e-6);
 
-        // Feature Reports 0x09 & 0x20
-        let rep09 = [0x09, 0xA1, 0xAD, 0xAE, 0x9A, 0x3A, 0x14, 0];
-        assert_eq!(parse_pairing_mac_0x09(&rep09).unwrap(), "14:3A:9A:AE:AD:A1");
+        // Feature Reports 0x09 & 0x20 (FIX #37: locally-administered test MAC)
+        let rep09 = [0x09, 0x01, 0x33, 0x22, 0x11, 0x00, 0x02, 0];
+        assert_eq!(parse_pairing_mac_0x09(&rep09).unwrap(), "02:00:11:22:33:01");
 
         let mut rep20 = [0u8; 64];
         rep20[0] = 0x20;

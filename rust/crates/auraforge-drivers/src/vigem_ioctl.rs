@@ -415,7 +415,9 @@ impl Drop for SendHandle {
     }
 }
 
-static ACTIVE_TARGETS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+// FIX #47: Store Arc<SendHandle> per virtual target so unplugging one pad only cancels its own
+// handle's notification IRP (keeping rumble alive on all other active pads) and Ctrl-C cleanup is memory-safe.
+static ACTIVE_TARGETS: Mutex<Vec<(Arc<SendHandle>, u32)>> = Mutex::new(Vec::new());
 static HOOKS_INSTALLED: Once = Once::new();
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
@@ -440,10 +442,9 @@ pub fn emergency_unplug_all() {
     let Ok(mut list) = ACTIVE_TARGETS.lock() else {
         return;
     };
-    for (handle_usize, serial_no) in list.drain(..) {
-        let h = handle_usize as HANDLE;
-        if !is_invalid_handle(h) {
-            let _ = send_unplug_sync(h, serial_no);
+    for (bus, serial_no) in list.drain(..) {
+        if !is_invalid_handle(bus.0) {
+            let _ = send_unplug_sync(bus.0, serial_no);
         }
     }
 }
@@ -482,44 +483,48 @@ pub fn is_vigembus_ready() -> bool {
     find_vigembus_device_path().is_some()
 }
 
+fn open_verified_bus_handle() -> Result<Arc<SendHandle>, VigemError> {
+    let path = find_vigembus_device_path().ok_or(VigemError::BusNotInstalled)?;
+    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let zero_h: HANDLE = unsafe { zeroed() };
+
+    let h = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            GENERIC_RW_ACCESS,
+            FILE_SHARE_RW,
+            null(),
+            OPEN_EXISTING_DISP,
+            FILE_FLAG_OVERLAPPED_IO,
+            zero_h,
+        )
+    };
+    if is_invalid_handle(h) {
+        return Err(VigemError::OpenBusFailed(unsafe { GetLastError() }));
+    }
+
+    let bus = Arc::new(SendHandle(h));
+    let ev = create_manual_event()?;
+    let ver = VigemCheckVersion {
+        size: size_of::<VigemCheckVersion>() as u32,
+        version: VIGEM_COMMON_VERSION,
+    };
+    overlapped_ioctl_in(bus.0, ev.0, IOCTL_VIGEM_CHECK_VERSION, &ver)
+        .map_err(VigemError::VersionCheckFailed)?;
+    Ok(bus)
+}
+
 pub struct VigemBusConnection {
-    bus_handle: Arc<SendHandle>,
+    _probe_handle: Arc<SendHandle>,
     next_serial: AtomicU32,
 }
 
 impl VigemBusConnection {
     pub fn connect() -> Result<Self, VigemError> {
         install_vigem_cleanup_hooks();
-        let path = find_vigembus_device_path().ok_or(VigemError::BusNotInstalled)?;
-        let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        let zero_h: HANDLE = unsafe { zeroed() };
-
-        let h = unsafe {
-            CreateFileW(
-                path_w.as_ptr(),
-                GENERIC_RW_ACCESS,
-                FILE_SHARE_RW,
-                null(),
-                OPEN_EXISTING_DISP,
-                FILE_FLAG_OVERLAPPED_IO,
-                zero_h,
-            )
-        };
-        if is_invalid_handle(h) {
-            return Err(VigemError::OpenBusFailed(unsafe { GetLastError() }));
-        }
-
-        let bus = Arc::new(SendHandle(h));
-        let ev = create_manual_event()?;
-        let ver = VigemCheckVersion {
-            size: size_of::<VigemCheckVersion>() as u32,
-            version: VIGEM_COMMON_VERSION,
-        };
-        overlapped_ioctl_in(bus.0, ev.0, IOCTL_VIGEM_CHECK_VERSION, &ver)
-            .map_err(VigemError::VersionCheckFailed)?;
-
+        let probe = open_verified_bus_handle()?;
         Ok(Self {
-            bus_handle: bus,
+            _probe_handle: probe,
             next_serial: AtomicU32::new(1),
         })
     }
@@ -532,6 +537,8 @@ impl VigemBusConnection {
     where
         F: Fn(GameFeedbackEvent) + Send + 'static,
     {
+        // FIX #47: Dedicated ViGEmBus handle per target isolates CancelIoEx to this target alone.
+        let target_bus = open_verified_bus_handle()?;
         let serial_no = self.next_serial.fetch_add(1, Ordering::Relaxed);
         let submit_event = create_manual_event()?;
         let (vendor_id, product_id) = kind.default_vid_pid();
@@ -544,7 +551,7 @@ impl VigemBusConnection {
             product_id,
         };
         overlapped_ioctl_in(
-            self.bus_handle.0,
+            target_bus.0,
             submit_event.0,
             IOCTL_VIGEM_PLUGIN_TARGET,
             &plugin,
@@ -556,32 +563,32 @@ impl VigemBusConnection {
             serial_no,
         };
         if let Err(e) = overlapped_ioctl_in(
-            self.bus_handle.0,
+            target_bus.0,
             submit_event.0,
             IOCTL_VIGEM_WAIT_DEVICE_READY,
             &wait_ready,
         ) {
-            let _ = send_unplug_sync(self.bus_handle.0, serial_no);
+            let _ = send_unplug_sync(target_bus.0, serial_no);
             return Err(VigemError::WaitReadyFailed(e));
         }
 
         if let Ok(mut reg) = ACTIVE_TARGETS.lock() {
-            reg.push((self.bus_handle.0 as usize, serial_no));
+            reg.push((Arc::clone(&target_bus), serial_no));
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut notify_thread = None;
 
         if let Some(cb) = on_feedback {
-            let bus_clone = Arc::clone(&self.bus_handle);
+            let bus_clone = Arc::clone(&target_bus);
             let stop_clone = Arc::clone(&stop_flag);
             notify_thread = Some(thread::spawn(move || {
-                run_notification_loop(bus_clone.0, serial_no, kind, stop_clone, cb);
+                run_notification_loop(bus_clone, serial_no, kind, stop_clone, cb);
             }));
         }
 
         Ok(VigemVirtualTarget {
-            bus_handle: Arc::clone(&self.bus_handle),
+            bus_handle: target_bus,
             submit_event,
             serial_no,
             kind,
@@ -616,8 +623,6 @@ impl VigemVirtualTarget {
             IOCTL_XUSB_SUBMIT_REPORT,
             &req,
         ) {
-            // FIX #6: Win32 error 259 (ERROR_NO_MORE_ITEMS / STATUS_NO_MORE_ENTRIES) means no game
-            // or XInput/HID consumer currently has a pending USB Interrupt-IN URB queued. Matches ViGEmClient.cpp.
             Ok(()) | Err(ERROR_NO_MORE_ITEMS_CODE) => Ok(()),
             Err(e) => Err(VigemError::SubmitFailed(e)),
         }
@@ -636,8 +641,6 @@ impl VigemVirtualTarget {
             IOCTL_DS4_SUBMIT_REPORT,
             &req,
         ) {
-            // FIX #6: hidclass.sys uses on-demand HID polling on virtual DS4; ERROR_NO_MORE_ITEMS (259)
-            // simply indicates no consumer handle is currently polling PendingUsbInRequests.
             Ok(()) | Err(ERROR_NO_MORE_ITEMS_CODE) => Ok(()),
             Err(e) => Err(VigemError::SubmitFailed(e)),
         }
@@ -656,8 +659,9 @@ impl VigemVirtualTarget {
         let _ = send_unplug_sync(self.bus_handle.0, self.serial_no);
 
         if let Ok(mut reg) = ACTIVE_TARGETS.lock() {
-            let key = (self.bus_handle.0 as usize, self.serial_no);
-            reg.retain(|&item| item != key);
+            let my_handle = self.bus_handle.0;
+            let my_serial = self.serial_no;
+            reg.retain(|(b, s)| !(b.0 == my_handle && *s == my_serial));
         }
 
         if let Some(jh) = self.notify_thread.take() {
@@ -765,7 +769,7 @@ fn send_unplug_sync(bus: HANDLE, serial_no: u32) -> Result<(), u32> {
 }
 
 fn run_notification_loop<F>(
-    bus: HANDLE,
+    bus: Arc<SendHandle>,
     serial_no: u32,
     kind: VigemTargetKind,
     stop: Arc<AtomicBool>,
@@ -787,7 +791,8 @@ fn run_notification_loop<F>(
                     small_motor: 0,
                     led_number: 0,
                 };
-                match overlapped_ioctl_inout(bus, ev.0, IOCTL_XUSB_REQUEST_NOTIFICATION, &mut req) {
+                match overlapped_ioctl_inout(bus.0, ev.0, IOCTL_XUSB_REQUEST_NOTIFICATION, &mut req)
+                {
                     Ok(()) => {
                         if stop.load(Ordering::Relaxed) {
                             break;
@@ -813,7 +818,8 @@ fn run_notification_loop<F>(
                         lightbar_color: [0; 3],
                     },
                 };
-                match overlapped_ioctl_inout(bus, ev.0, IOCTL_DS4_REQUEST_NOTIFICATION, &mut req) {
+                match overlapped_ioctl_inout(bus.0, ev.0, IOCTL_DS4_REQUEST_NOTIFICATION, &mut req)
+                {
                     Ok(()) => {
                         if stop.load(Ordering::Relaxed) {
                             break;

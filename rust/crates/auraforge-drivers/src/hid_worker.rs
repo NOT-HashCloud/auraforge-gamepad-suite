@@ -15,9 +15,9 @@ use auraforge_protocol::ds4::{
     parse_ds4_input, Ds4InputFrame, Ds4OutputState, DS4_DONGLE_PID, DS4_V1_PID, DS4_V2_PID,
 };
 use auraforge_protocol::dualsense::{
-    parse_dualsense_input, parse_pairing_mac_0x09, BatteryState, DualSenseDecodeError,
-    DualSenseFirmwareInfo, DualSenseInputFrame, DualSenseOutputState, ImuCalibration,
-    DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID,
+    parse_dualsense_input, parse_pairing_mac_0x09, verify_bt_packet_crc32, BatteryState,
+    DualSenseDecodeError, DualSenseFirmwareInfo, DualSenseInputFrame, DualSenseOutputState,
+    ImuCalibration, BT_FEATURE_CRC_SEED, DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID,
 };
 use auraforge_protocol::math::{SensorClockJitterTracker, SensorClockSample};
 use hidapi::{HidApi, HidDevice};
@@ -114,6 +114,7 @@ impl std::error::Error for HidTransportError {}
 pub enum GamepadReadOutcome {
     Timeout,
     WokeBluetoothExtendedMode,
+    DroppedCorruptPacket,
     DualSense {
         frame: DualSenseInputFrame,
         clock_jitter: Option<SensorClockSample>,
@@ -121,6 +122,7 @@ pub enum GamepadReadOutcome {
     },
     DualShock4 {
         frame: Ds4InputFrame,
+        sensor_dt_sec: Option<f64>,
     },
 }
 
@@ -294,6 +296,7 @@ pub struct SonyGamepadDevice {
     bt_seq: u8,
     verify_bt_input_crc: bool,
     clock_tracker: SensorClockJitterTracker,
+    ds4_last_ts: Option<u16>,
     start_instant: Instant,
     buffered_first_packet: Option<Vec<u8>>,
 }
@@ -328,7 +331,7 @@ impl SonyGamepadDevice {
             let _ = dev.set_blocking_mode(true);
 
             // Wake Bluetooth Extended Report mode (0x31 on DualSense via 0x05; 0x11 on DS4 via 0x02).
-            wake_extended_reports(&dev, cand.model);
+            wake_extended_reports(&dev, cand.model, cand.is_bluetooth);
 
             let probe_tries = if multi_candidates { 6 } else { 3 };
             let mut got_packet: Option<Vec<u8>> = None;
@@ -384,27 +387,22 @@ impl SonyGamepadDevice {
         let mut imu_calibration = ImuCalibration::default();
         let mut firmware_info = None;
 
+        // FIX #46: Read Feature Reports into 128-byte buffers so Windows HidD_GetFeature succeeds
+        // over both USB and Bluetooth (where a 4-byte 0xA3 CRC-32 is appended).
         if cand.model.is_dualsense_family() {
-            let mut buf05 = [0u8; 41];
-            buf05[0] = 0x05;
-            if let Ok(n) = dev.get_feature_report(&mut buf05) {
-                if let Ok(cal) = ImuCalibration::from_feature_report_0x05(&buf05[..n]) {
+            if let Some(buf05) = read_feature_report_128(&dev, 0x05, 41, cand.is_bluetooth) {
+                if let Ok(cal) = ImuCalibration::from_feature_report_0x05(&buf05[..41]) {
                     imu_calibration = cal;
                 }
             }
-
-            let mut buf09 = [0u8; 20];
-            buf09[0] = 0x09;
-            if let Ok(n) = dev.get_feature_report(&mut buf09) {
-                if let Ok(mac) = parse_pairing_mac_0x09(&buf09[..n]) {
+            if let Some(buf09) = read_feature_report_128(&dev, 0x09, 20, cand.is_bluetooth) {
+                if let Ok(mac) = parse_pairing_mac_0x09(&buf09[..20]) {
                     mac_address = mac;
                 }
             }
-
-            let mut buf20 = [0u8; 64];
-            buf20[0] = 0x20;
-            if let Ok(n) = dev.get_feature_report(&mut buf20) {
-                if let Ok(fw) = DualSenseFirmwareInfo::from_feature_report_0x20(cand.pid, &buf20[..n])
+            if let Some(buf20) = read_feature_report_128(&dev, 0x20, 64, cand.is_bluetooth) {
+                if let Ok(fw) =
+                    DualSenseFirmwareInfo::from_feature_report_0x20(cand.pid, &buf20[..64])
                 {
                     firmware_info = Some(fw);
                 }
@@ -422,6 +420,7 @@ impl SonyGamepadDevice {
             bt_seq: 0,
             verify_bt_input_crc: true,
             clock_tracker: SensorClockJitterTracker::default(),
+            ds4_last_ts: None,
             start_instant: Instant::now(),
             buffered_first_packet: first_pkt,
         };
@@ -485,23 +484,49 @@ impl SonyGamepadDevice {
                 }
                 Err(DualSenseDecodeError::BluetoothBasicModeNeedsWake) => {
                     self.candidate.is_bluetooth = true;
-                    wake_extended_reports(&self.dev, self.candidate.model);
+                    wake_extended_reports(&self.dev, self.candidate.model, true);
                     let mut wake_out = DualSenseOutputState::default();
                     wake_out.compat_vibration2 = self.supports_compat_vibration2();
                     let _ = self.write_dualsense_output(&wake_out);
                     Ok(GamepadReadOutcome::WokeBluetoothExtendedMode)
                 }
+                // FIX #18: Skip single corrupt Bluetooth frames instead of dropping the controller.
+                Err(
+                    DualSenseDecodeError::CrcMismatch { .. }
+                    | DualSenseDecodeError::PacketTooShort
+                    | DualSenseDecodeError::UnsupportedReportId(_),
+                ) => Ok(GamepadReadOutcome::DroppedCorruptPacket),
                 Err(e) => Err(HidTransportError::DecodeError(e)),
             }
         } else {
             match parse_ds4_input(pkt, self.candidate.is_bluetooth, self.verify_bt_input_crc) {
-                Ok(frame) => Ok(GamepadReadOutcome::DualShock4 { frame }),
+                Ok(frame) => {
+                    // FIX #52: Track DS4 5.333us hardware sensor clock delta for smooth gyro aim.
+                    let sensor_dt_sec = self
+                        .ds4_last_ts
+                        .map(|prev| {
+                            let ticks = frame.sensor_timestamp_ticks.wrapping_sub(prev);
+                            (ticks as f64) * (16.0 / 3_000_000.0)
+                        })
+                        .filter(|&dt| (0.0002..=0.05).contains(&dt));
+                    self.ds4_last_ts = Some(frame.sensor_timestamp_ticks);
+                    Ok(GamepadReadOutcome::DualShock4 {
+                        frame,
+                        sensor_dt_sec,
+                    })
+                }
                 Err(DualSenseDecodeError::BluetoothBasicModeNeedsWake) => {
                     self.candidate.is_bluetooth = true;
-                    wake_extended_reports(&self.dev, self.candidate.model);
+                    wake_extended_reports(&self.dev, self.candidate.model, true);
                     let _ = self.write_ds4_output(&Ds4OutputState::default());
                     Ok(GamepadReadOutcome::WokeBluetoothExtendedMode)
                 }
+                // FIX #18: Skip transient corrupt Bluetooth frames on DS4 as well.
+                Err(
+                    DualSenseDecodeError::CrcMismatch { .. }
+                    | DualSenseDecodeError::PacketTooShort
+                    | DualSenseDecodeError::UnsupportedReportId(_),
+                ) => Ok(GamepadReadOutcome::DroppedCorruptPacket),
                 Err(e) => Err(HidTransportError::DecodeError(e)),
             }
         }
@@ -578,15 +603,37 @@ impl SonyGamepadDevice {
     }
 }
 
-fn wake_extended_reports(dev: &HidDevice, model: SonyModel) {
+fn verify_bt_feature_slice(buf: &[u8], usb_len: usize, is_bt: bool) -> bool {
+    if !is_bt || buf.len() < usb_len + 4 {
+        return true;
+    }
+    let crc_slice = &buf[usb_len..usb_len + 4];
+    if crc_slice == [0, 0, 0, 0] {
+        return true;
+    }
+    verify_bt_packet_crc32(BT_FEATURE_CRC_SEED, &buf[..usb_len + 4]).is_ok()
+}
+
+fn read_feature_report_128(
+    dev: &HidDevice,
+    report_id: u8,
+    usb_len: usize,
+    is_bt: bool,
+) -> Option<[u8; 128]> {
+    let mut buf = [0u8; 128];
+    buf[0] = report_id;
+    let n = dev.get_feature_report(&mut buf).ok()?;
+    if n < usb_len || !verify_bt_feature_slice(&buf[..n.min(128)], usb_len, is_bt) {
+        return None;
+    }
+    Some(buf)
+}
+
+fn wake_extended_reports(dev: &HidDevice, model: SonyModel, is_bt: bool) {
     if model.is_dualsense_family() {
-        let mut rep05 = [0u8; 41];
-        rep05[0] = 0x05;
-        let _ = dev.get_feature_report(&mut rep05);
+        let _ = read_feature_report_128(dev, 0x05, 41, is_bt);
     } else {
-        let mut rep02 = [0u8; 37];
-        rep02[0] = 0x02;
-        let _ = dev.get_feature_report(&mut rep02);
+        let _ = read_feature_report_128(dev, 0x02, 37, is_bt);
     }
 }
 
@@ -623,5 +670,15 @@ mod tests {
             format_mac_colon("02-00-00-00-00-01").as_deref(),
             Some("02:00:00:00:00:01")
         );
+
+        // FIX #46: Verify 128-byte padded Bluetooth 0xA3 Feature Report CRC validation
+        let mut rep09_bt = [0u8; 128];
+        rep09_bt[0] = 0x09;
+        rep09_bt[1..7].copy_from_slice(&[0x01, 0x33, 0x22, 0x11, 0x00, 0x02]);
+        let crc = auraforge_protocol::dualsense::compute_ds_crc32(BT_FEATURE_CRC_SEED, &rep09_bt[..20]);
+        rep09_bt[20..24].copy_from_slice(&crc.to_le_bytes());
+        assert!(verify_bt_feature_slice(&rep09_bt, 20, true));
+        rep09_bt[3] ^= 0xFF;
+        assert!(!verify_bt_feature_slice(&rep09_bt, 20, true));
     }
 }

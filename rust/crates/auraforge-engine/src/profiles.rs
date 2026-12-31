@@ -15,6 +15,8 @@ use auraforge_protocol::math::{HapticBalanceMode, StickCurve, StickShapingParams
 use auraforge_protocol::triggers::{TriggerEffect, TriggerIntensity};
 use serde::{Deserialize, Serialize};
 
+use crate::qc_reports::{atomic_write_str_with_backup, read_json_with_backup};
+
 /// Canonical physical button / trigger identifiers across DualSense, DualSense Edge, DS4, and Xbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PhysicalButton {
@@ -221,6 +223,7 @@ pub enum GyroAxisMix {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GyroConfig {
     pub mode: GyroMode,
     /// Real-world sensitivity ratio (`4.0` = 90 deg physical turn produces 360 deg in-game turn).
@@ -285,8 +288,9 @@ pub enum TransportPreference {
     BluetoothOnly,
 }
 
-/// Complete v3.0 Controller Profile.
+/// Complete v3.0 Controller Profile (`#[serde(default)]` ensures new fields never break older files).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ControllerProfile {
     pub name: String,
     pub output_target: VigemTargetKind,
@@ -344,7 +348,9 @@ impl Default for ControllerProfile {
             lightbar_rgb: [37, 99, 235],
             player_leds: 1,
             b16_mic_action: MicButtonAction::ControllerHardwareOnly,
-            shift_share_media: true,
+            // FIX #52: Default Share+D-Pad media shift to false so holding Share/Back in games
+            // never triggers Windows volume/track keys unless explicitly enabled.
+            shift_share_media: false,
             ps_chord_shortcuts: true,
             idle_disconnect_min: 0,
             bindings: BTreeMap::new(),
@@ -484,11 +490,13 @@ pub fn get_appdata_auraforge_dir() -> PathBuf {
     }
 }
 
-/// Loads v3.0 `profiles_v3.json`, or automatically migrates Python v2.1 `ds4_profiles.json` on first run.
+/// FIX #26: Loads `profiles_v3.json` with automatic `.bak` recovery & `.corrupt` preservation,
+/// or migrates Python v2.1 `ds4_profiles.json` on first run.
 pub fn load_or_migrate_profiles(appdata_dir: &Path) -> Vec<ControllerProfile> {
     let v3_path = appdata_dir.join("profiles_v3.json");
-    if let Ok(raw) = fs::read_to_string(&v3_path) {
-        if let Ok(list) = serde_json::from_str::<Vec<ControllerProfile>>(&raw) {
+    let bak_path = appdata_dir.join("profiles_v3.json.bak");
+    if v3_path.exists() || bak_path.exists() {
+        if let Some(list) = read_json_with_backup::<Vec<ControllerProfile>>(&v3_path) {
             if !list.is_empty() {
                 return list;
             }
@@ -509,10 +517,9 @@ pub fn load_or_migrate_profiles(appdata_dir: &Path) -> Vec<ControllerProfile> {
 }
 
 pub fn save_v3_profiles(appdata_dir: &Path, profiles: &[ControllerProfile]) -> std::io::Result<()> {
-    fs::create_dir_all(appdata_dir)?;
     let v3_path = appdata_dir.join("profiles_v3.json");
-    let json = serde_json::to_string_pretty(profiles)?;
-    fs::write(v3_path, json)
+    let json = serde_json::to_string_pretty(profiles).map_err(std::io::Error::other)?;
+    atomic_write_str_with_backup(&v3_path, &json).map_err(std::io::Error::other)
 }
 
 // ---------------- ZERO-FRICTION IMPORTERS (PYTHON v2.1, DS4WINDOWS XML, DSX JSON) ----------------
@@ -859,5 +866,33 @@ mod tests {
         assert_eq!(dsx_prof.l2_effect.mode_name(), "Bow");
         assert_eq!(dsx_prof.r2_effect.mode_name(), "MachineGun");
         assert_eq!(dsx_prof.lightbar_rgb, [0, 240, 200]);
+    }
+
+    #[test]
+    fn corrupt_profile_file_recovers_from_bak_and_fills_missing_serde_fields() {
+        let tmp = std::env::temp_dir().join("auraforge_profiles_bak_test");
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut custom = build_builtin_v3_profiles();
+        custom[0].name = "Saved Primary Profile".to_string();
+        save_v3_profiles(&tmp, &custom).expect("first save");
+        custom[0].name = "Saved Updated Profile".to_string();
+        save_v3_profiles(&tmp, &custom).expect("second save creates .bak");
+        assert!(tmp.join("profiles_v3.json.bak").exists());
+
+        // Corrupt primary profiles_v3.json -> recovers from .bak and preserves .corrupt
+        fs::write(tmp.join("profiles_v3.json"), "[{truncated").unwrap();
+        let recovered = load_or_migrate_profiles(&tmp);
+        assert_eq!(recovered[0].name, "Saved Primary Profile");
+        assert!(tmp.join("profiles_v3.json.corrupt").exists());
+
+        // Minimal partial JSON -> #[serde(default)] fills all newer fields cleanly
+        fs::write(tmp.join("profiles_v3.json"), r#"[{"name":"Minimal Schema"}]"#).unwrap();
+        let partial = load_or_migrate_profiles(&tmp);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].name, "Minimal Schema");
+        assert!(!partial[0].shift_share_media);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
