@@ -3,15 +3,17 @@
 //!   KPI metric tiles, pill toggle switches, segmented controls, and human-friendly labels
 //!   (zero raw Rust enum dumps, zero cramped debug walls).
 
+use std::ffi::c_void;
 use std::path::PathBuf;
 
 use auraforge_audio::AudioHapticsConfig;
 use auraforge_drivers::send_input::{KeyTarget, MouseButton};
 use auraforge_drivers::vigem_ioctl::VigemTargetKind;
 use auraforge_engine::profiles::{
-    BindingModifier, ButtonBinding, GyroMode, LightbarMode, PhysicalButton, RemapTarget,
-    TouchpadMode,
+    BindingModifier, ButtonBinding, GyroAxisMix, GyroMode, LightbarMode, MicButtonAction,
+    PhysicalButton, RemapTarget, TouchpadMode, TransportPreference,
 };
+use auraforge_protocol::math::HapticBalanceMode;
 use auraforge_engine::qc_reports::{evaluate_guided_test_steps, RepairShopMetadata};
 use auraforge_engine::supervisor::{
     DiagnosticGrade, EngineCommand, EngineUiSnapshot, SlotSnapshot, StickCalibCommand,
@@ -28,12 +30,13 @@ use crate::gauges::{
     draw_trigger_force_profile,
 };
 use crate::theme::{
-    card_frame, contrast_ratio, well_frame, AccentChoice, Palette, SurfacePreset, UiThemeConfig,
+    contrast_ratio, show_card, show_well, well_frame, AccentChoice, Palette, SurfacePreset,
+    UiThemeConfig,
 };
 use crate::widgets::{
-    danger_button, draw_sidebar_brand, labeled_switch, metric_tile, nav_rail_button,
-    primary_button, section_header, section_header_with_actions, segmented_control, status_pill,
-    NavIcon,
+    danger_button, draw_sidebar_brand, labeled_slider, labeled_switch, metric_tile,
+    nav_rail_button, primary_button, section_header, section_header_with_actions,
+    segmented_control, status_pill, NavIcon,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +73,8 @@ pub struct AppUiState {
     pub ticket_id: String,
     pub mask_qc_mac: bool,
     pub second_nvs_confirm: bool,
+    pub last_scroll_content_rect: egui::Rect,
+    pub last_panel_max_x: f32,
     pub nickname_drafts: std::collections::BTreeMap<String, String>,
 }
 
@@ -88,6 +93,8 @@ impl Default for AppUiState {
             ticket_id: String::new(),
             mask_qc_mac: true,
             second_nvs_confirm: false,
+            last_scroll_content_rect: egui::Rect::NOTHING,
+            last_panel_max_x: 0.0,
             nickname_drafts: std::collections::BTreeMap::new(),
         }
     }
@@ -96,6 +103,7 @@ impl Default for AppUiState {
 pub struct UiFrameResult {
     pub close_to_tray_requested: bool,
     pub theme_changed: bool,
+    pub pending_profile_import_xml: Option<bool>,
 }
 
 fn grade_color(g: DiagnosticGrade, pal: Palette) -> Color32 {
@@ -140,6 +148,7 @@ pub fn render_workspace_ui(
     let mut result = UiFrameResult {
         close_to_tray_requested: false,
         theme_changed: false,
+        pending_profile_import_xml: None,
     };
 
     if state.custom_hex_draft.is_empty() {
@@ -291,7 +300,7 @@ pub fn render_workspace_ui(
                         .map(|p| p.name.as_str())
                         .unwrap_or("Default");
                     egui::ComboBox::from_id_salt("hdr_profile_combo")
-                        .width(190.0)
+                        .width(170.0)
                         .selected_text(cur_name)
                         .show_ui(ui, |ui| {
                             for (idx, p) in snap.profiles.iter().enumerate() {
@@ -320,29 +329,82 @@ pub fn render_workspace_ui(
 
             ui.add_space(14.0);
 
+            // FIX #59 & #61: Use floating overlay scrollbar and match ScrollArea width 1:1 with
+            // CentralPanel so cards align pixel-flush with the top header and shrink immediately.
+            state.last_panel_max_x = ui.max_rect().max.x;
+            ui.spacing_mut().scroll.floating = true;
+            let outer_panel_w = ui.available_width().max(240.0);
             ScrollArea::vertical()
+                .id_salt((state.active_tab as u8) * 10 + (state.diag_sub_tab as u8))
+                .max_width(outer_panel_w)
                 .auto_shrink([false, false])
-                .show(ui, |ui| match state.active_tab {
-                    WorkspaceTab::Overview => {
-                        render_overview_tab(ui, pal, snap, active_slot, cur_prof_idx, supervisor, state)
+                .show(ui, |ui| {
+                    ui.set_max_width(outer_panel_w);
+                    ui.set_min_width(outer_panel_w);
+                    match state.active_tab {
+                        WorkspaceTab::Overview => {
+                            render_overview_tab(
+                                ui,
+                                pal,
+                                snap,
+                                active_slot,
+                                cur_prof_idx,
+                                supervisor,
+                                state,
+                            );
+                        }
+                        WorkspaceTab::SticksGyro => {
+                            render_sticks_gyro_tab(
+                                ui,
+                                pal,
+                                snap,
+                                active_slot,
+                                cur_prof_idx,
+                                supervisor,
+                            );
+                        }
+                        WorkspaceTab::Remapper => {
+                            render_remapper_tab(
+                                ui,
+                                pal,
+                                snap,
+                                active_slot,
+                                cur_prof_idx,
+                                supervisor,
+                                state,
+                            );
+                        }
+                        WorkspaceTab::Triggers => {
+                            render_triggers_tab(
+                                ui,
+                                pal,
+                                snap,
+                                active_slot,
+                                cur_prof_idx,
+                                supervisor,
+                            );
+                        }
+                        WorkspaceTab::Audio => {
+                            render_audio_tab(ui, pal, snap, cur_prof_idx, supervisor);
+                        }
+                        WorkspaceTab::Diagnostics => {
+                            render_diagnostics_tab(ui, pal, snap, active_slot, supervisor, state);
+                        }
+                        WorkspaceTab::Settings => {
+                            let (th_changed, import_req) = render_settings_tab(
+                                ui,
+                                pal,
+                                snap,
+                                cur_prof_idx,
+                                supervisor,
+                                theme_cfg,
+                                state,
+                            );
+                            result.theme_changed = th_changed;
+                            result.pending_profile_import_xml = import_req;
+                        }
                     }
-                    WorkspaceTab::SticksGyro => {
-                        render_sticks_gyro_tab(ui, pal, snap, active_slot, cur_prof_idx, supervisor)
-                    }
-                    WorkspaceTab::Remapper => {
-                        render_remapper_tab(ui, pal, snap, active_slot, cur_prof_idx, supervisor, state)
-                    }
-                    WorkspaceTab::Triggers => {
-                        render_triggers_tab(ui, pal, snap, active_slot, cur_prof_idx, supervisor)
-                    }
-                    WorkspaceTab::Audio => render_audio_tab(ui, pal, snap, supervisor),
-                    WorkspaceTab::Diagnostics => {
-                        render_diagnostics_tab(ui, pal, snap, active_slot, supervisor, state)
-                    }
-                    WorkspaceTab::Settings => {
-                        result.theme_changed =
-                            render_settings_tab(ui, pal, snap, cur_prof_idx, supervisor, theme_cfg, state);
-                    }
+                    state.last_scroll_content_rect = ui.min_rect();
                 });
 
             if !snap.last_system_notice.is_empty() {
@@ -371,17 +433,21 @@ fn render_overview_tab(
     let mut prof = base_prof.clone();
     let mut dirty = false;
 
-    // Hero Row: Interactive DualSense Visual (Left 63%) + Quick Controls Card (Right 37%)
+    // FIX #59: Hero Row sized to exact available width (`left_w + gap + right_w == total_w`)
+    // with matched 364px height so both hero cards align top-to-bottom at every window size.
+    let hero_h = 364.0;
     ui.horizontal_top(|ui| {
         let total_w = ui.available_width();
-        let right_w = 310.0f32.min(total_w * 0.40);
-        let left_w = (total_w - right_w - 14.0).max(380.0);
+        let gap = ui.spacing().item_spacing.x;
+        let right_w = (total_w * 0.38).clamp(300.0, 420.0).min(total_w * 0.46);
+        let left_w = (total_w - right_w - gap).max(240.0);
 
         ui.allocate_ui_with_layout(
-            Vec2::new(left_w, 332.0),
+            Vec2::new(left_w, hero_h),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                let res = draw_dualsense_hero(ui, pal, &prof, slot, None, false, 332.0);
+                ui.set_max_width(left_w);
+                let res = draw_dualsense_hero(ui, pal, &prof, slot, None, false, hero_h);
                 if let Some(btn) = res.clicked_button {
                     state.selected_remap_btn = btn;
                     state.active_tab = WorkspaceTab::Remapper;
@@ -389,15 +455,13 @@ fn render_overview_tab(
             },
         );
 
-        ui.add_space(4.0);
-
         ui.allocate_ui_with_layout(
-            Vec2::new(right_w, 332.0),
+            Vec2::new(right_w, hero_h),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                card_frame(pal).show(ui, |ui| {
-                    ui.set_min_height(300.0);
-                    ui.set_width(ui.available_width());
+                ui.set_max_width(right_w);
+                show_card(ui, pal, |ui| {
+                    ui.set_min_height(hero_h - 34.0);
                     section_header(
                         ui,
                         pal,
@@ -420,7 +484,7 @@ fn render_overview_tab(
                         if slot.is_some() {
                             "Start Virtual Controller"
                         } else {
-                            "Connect Controller to Start"
+                            "Start (Connect Pad)"
                         },
                     )
                     .clicked()
@@ -453,7 +517,7 @@ fn render_overview_tab(
                     }
 
                     ui.add_space(10.0);
-                    ui.label(RichText::new("Quick Lightbar Color").size(12.0).color(pal.text_secondary));
+                    ui.label(RichText::new("Quick Lightbar Color & Picker").size(12.0).color(pal.text_secondary));
                     ui.horizontal_wrapped(|ui| {
                         for rgb in [
                             [59, 130, 246],
@@ -481,6 +545,16 @@ fn render_overview_tab(
                                     mic_led: None,
                                 });
                             }
+                        }
+                        if ui.color_edit_button_srgb(&mut prof.lightbar_rgb).changed() {
+                            prof.lightbar_mode = LightbarMode::ManualRgb;
+                            dirty = true;
+                            supervisor.send_command(EngineCommand::SetLeds {
+                                slot: slot_idx,
+                                rgb: Some(prof.lightbar_rgb),
+                                player_leds: None,
+                                mic_led: None,
+                            });
                         }
                     });
 
@@ -511,73 +585,70 @@ fn render_overview_tab(
 
     ui.add_space(14.0);
 
-    // Bottom 4 KPI Metric Tiles
-    ui.horizontal_wrapped(|ui| {
-        let (bat_val, bat_sub, bat_col) = match slot {
-            Some(s) => (
-                format!("{}%", s.battery_pct),
-                format!("{} • {}", s.battery_state, s.board_revision),
-                if s.battery_pct >= 30 { pal.pass } else { pal.warn },
+    // FIX #59: Equal 4-column KPI Metric Row spanning 100% of Overview width.
+    let (bat_val, bat_sub, bat_col) = match slot {
+        Some(s) => (
+            format!("{}%", s.battery_pct),
+            format!("{} • {}", s.battery_state, s.board_revision),
+            if s.battery_pct >= 30 { pal.pass } else { pal.warn },
+        ),
+        None => (
+            "Standby".to_string(),
+            "No controller attached".to_string(),
+            pal.text_secondary,
+        ),
+    };
+    let (hz_val, hz_sub) = match slot {
+        Some(s) if s.polling.avg_hz > 0.0 => (
+            format!("{:.0} Hz", s.polling.avg_hz),
+            format!(
+                "Jitter {:.2} ms • Clock {:.2} ms",
+                s.polling.host_jitter_ms, s.polling.sensor_clock_mean_ms
             ),
-            None => (
-                "Standby".to_string(),
-                "No controller attached".to_string(),
-                pal.text_secondary,
-            ),
-        };
-        metric_tile(ui, pal, "POWER & HARDWARE", &bat_val, &bat_sub, bat_col);
-
-        let (hz_val, hz_sub) = match slot {
-            Some(s) if s.polling.avg_hz > 0.0 => (
-                format!("{:.0} Hz", s.polling.avg_hz),
-                format!("Jitter {:.2} ms • Clock {:.2} ms", s.polling.host_jitter_ms, s.polling.sensor_clock_mean_ms),
-            ),
-            _ => (
-                "—".to_string(),
-                "Waiting for HID packets".to_string(),
-            ),
-        };
-        metric_tile(ui, pal, "POLLING & LATENCY", &hz_val, &hz_sub, pal.accent);
-
-        let fg_val = if snap.foreground_exe.is_empty() {
-            "Desktop".to_string()
-        } else {
-            snap.foreground_exe.clone()
-        };
+        ),
+        _ => ("—".to_string(), "Waiting for HID packets".to_string()),
+    };
+    let fg_val = if snap.foreground_exe.is_empty() {
+        "Desktop".to_string()
+    } else {
+        snap.foreground_exe.clone()
+    };
+    let (drv_val, drv_sub, drv_col) = if snap.driver_health.vigembus_ready {
+        (
+            "ViGEmBus Ready".to_string(),
+            if snap.driver_health.hidhide_installed {
+                "HidHide Active".to_string()
+            } else {
+                "HidHide Optional".to_string()
+            },
+            pal.pass,
+        )
+    } else {
+        (
+            "ViGEmBus Missing".to_string(),
+            "Run bundled ViGEmBus setup".to_string(),
+            pal.warn,
+        )
+    };
+    ui.columns(4, |cols| {
+        metric_tile(&mut cols[0], pal, "POWER & HARDWARE", &bat_val, &bat_sub, bat_col);
+        metric_tile(&mut cols[1], pal, "POLLING & LATENCY", &hz_val, &hz_sub, pal.accent);
         metric_tile(
-            ui,
+            &mut cols[2],
             pal,
             "FOREGROUND WATCHER",
             &fg_val,
             "Auto-switches linked profiles",
             pal.text_primary,
         );
-
-        let (drv_val, drv_sub, drv_col) = if snap.driver_health.vigembus_ready {
-            (
-                "ViGEmBus Ready".to_string(),
-                if snap.driver_health.hidhide_installed {
-                    "HidHide Active".to_string()
-                } else {
-                    "HidHide Optional".to_string()
-                },
-                pal.pass,
-            )
-        } else {
-            (
-                "ViGEmBus Missing".to_string(),
-                "Install drivers\\ViGEmBus_Setup.exe".to_string(),
-                pal.warn,
-            )
-        };
-        metric_tile(ui, pal, "KERNEL DRIVERS", &drv_val, &drv_sub, drv_col);
+        metric_tile(&mut cols[3], pal, "KERNEL DRIVERS", &drv_val, &drv_sub, drv_col);
     });
 
     if let Some(s) = slot {
         if !s.transport_hint.is_empty() {
             ui.add_space(12.0);
-            card_frame(pal).show(ui, |ui| {
-                ui.colored_label(pal.warn, &s.transport_hint);
+            show_card(ui, pal, |ui| {
+                ui.add(egui::Label::new(RichText::new(&s.transport_hint).color(pal.warn)).wrap());
             });
         }
     }
@@ -598,92 +669,31 @@ fn render_sticks_gyro_tab(
     let mut dirty = false;
 
     ui.columns(2, |cols| {
-        card_frame(pal).show(&mut cols[0], |ui| {
-            section_header(ui, pal, "Left Analog Stick", "Radial deadzone, anti-deadzone & response curve.");
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    if ui
-                        .add(egui::Slider::new(&mut prof.left_stick.deadzone, 0.0..=0.40).text("Deadzone"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut prof.left_stick.anti_deadzone, 0.0..=0.35).text("Anti-DZ"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut prof.left_stick.sensitivity, 0.5..=2.0).text("Sensitivity"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    ui.add_space(4.0);
-                    if segmented_control(
-                        ui,
-                        pal,
-                        &mut prof.left_stick.curve,
-                        &[
-                            ("Linear", StickCurve::Linear),
-                            ("Enhanced", StickCurve::Enhanced),
-                            ("Quad", StickCurve::Quadratic),
-                            ("Instant", StickCurve::Instant),
-                        ],
-                    ) {
-                        dirty = true;
-                    }
-                });
-                draw_stick_transfer_curve(ui, pal, "LS", &prof.left_stick);
-            });
-        });
-
-        card_frame(pal).show(&mut cols[1], |ui| {
-            section_header(ui, pal, "Right Analog Stick", "Precision camera shaping & anti-deadzone.");
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    if ui
-                        .add(egui::Slider::new(&mut prof.right_stick.deadzone, 0.0..=0.40).text("Deadzone"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut prof.right_stick.anti_deadzone, 0.0..=0.35).text("Anti-DZ"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut prof.right_stick.sensitivity, 0.5..=2.0).text("Sensitivity"))
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    ui.add_space(4.0);
-                    if segmented_control(
-                        ui,
-                        pal,
-                        &mut prof.right_stick.curve,
-                        &[
-                            ("Linear", StickCurve::Linear),
-                            ("Enhanced", StickCurve::Enhanced),
-                            ("Quad", StickCurve::Quadratic),
-                            ("Instant", StickCurve::Instant),
-                        ],
-                    ) {
-                        dirty = true;
-                    }
-                });
-                draw_stick_transfer_curve(ui, pal, "RS", &prof.right_stick);
-            });
-        });
+        if render_stick_shaping_card(
+            &mut cols[0],
+            pal,
+            "Left Analog Stick",
+            "Radial deadzone, anti-deadzone & response curve.",
+            "LS",
+            &mut prof.left_stick,
+        ) {
+            dirty = true;
+        }
+        if render_stick_shaping_card(
+            &mut cols[1],
+            pal,
+            "Right Analog Stick",
+            "Precision camera shaping & anti-deadzone.",
+            "RS",
+            &mut prof.right_stick,
+        ) {
+            dirty = true;
+        }
     });
 
     ui.add_space(14.0);
 
-    card_frame(pal).show(ui, |ui| {
+    show_card(ui, pal, |ui| {
         section_header(
             ui,
             pal,
@@ -709,19 +719,73 @@ fn render_sticks_gyro_tab(
         }
 
         ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            if labeled_switch(ui, pal, "Enable Right-Stick Flick Stick", &mut prof.gyro.flick_stick_enabled) {
+        ui.label(RichText::new("Horizontal Gyro Axis Mix").size(12.0).color(pal.text_secondary));
+        if segmented_control(
+            ui,
+            pal,
+            &mut prof.gyro.axis_mix,
+            &[
+                ("Yaw Only", GyroAxisMix::YawOnly),
+                ("Roll Only", GyroAxisMix::RollOnly),
+                ("Combined Yaw + Roll", GyroAxisMix::CombinedYawRoll),
+            ],
+        ) {
+            dirty = true;
+        }
+
+        ui.add_space(10.0);
+        // FIX #59: 2-column grid with `labeled_slider` so sliders never overflow narrow or zoomed windows.
+        ui.columns(2, |cols| {
+            if labeled_slider(
+                &mut cols[0],
+                pal,
+                "Natural Scale (RWS)",
+                &mut prof.gyro.natural_scale,
+                0.5..=8.0,
+            ) {
                 dirty = true;
             }
-            ui.add_space(12.0);
-            if labeled_switch(ui, pal, "Invert Pitch (Y)", &mut prof.gyro.invert_y) {
+            if labeled_slider(
+                &mut cols[0],
+                pal,
+                "Stillness Deadzone (rad/s)",
+                &mut prof.gyro.deadzone_rad_s,
+                0.0..=0.08,
+            ) {
                 dirty = true;
             }
-            ui.add_space(12.0);
-            if ui
-                .add(egui::Slider::new(&mut prof.gyro.natural_scale, 0.5..=8.0).text("Natural Scale (RWS)"))
-                .changed()
+            cols[0].add_space(4.0);
+            if labeled_switch(
+                &mut cols[0],
+                pal,
+                "Enable Right-Stick Flick Stick",
+                &mut prof.gyro.flick_stick_enabled,
+            ) {
+                dirty = true;
+            }
+
+            if labeled_slider(
+                &mut cols[1],
+                pal,
+                "In-Game 360 Counts",
+                &mut prof.gyro.counts_per_360,
+                500.0..=16_000.0,
+            ) {
+                dirty = true;
+            }
+            if prof.gyro.flick_stick_enabled
+                && labeled_slider(
+                    &mut cols[1],
+                    pal,
+                    "Flick Snap Duration (ms)",
+                    &mut prof.gyro.flick_stick_time_ms,
+                    40.0..=250.0,
+                )
             {
+                dirty = true;
+            }
+            cols[1].add_space(4.0);
+            if labeled_switch(&mut cols[1], pal, "Invert Pitch (Y)", &mut prof.gyro.invert_y) {
                 dirty = true;
             }
         });
@@ -741,6 +805,18 @@ fn render_sticks_gyro_tab(
             ],
         ) {
             dirty = true;
+        }
+        if prof.touchpad_mode == TouchpadMode::MouseAndScroll {
+            ui.add_space(6.0);
+            if labeled_slider(
+                ui,
+                pal,
+                "Touchpad Cursor Speed",
+                &mut prof.touchpad_sensitivity,
+                0.4..=3.5,
+            ) {
+                dirty = true;
+            }
         }
     });
 
@@ -782,7 +858,7 @@ fn render_remapper_tab(
 
     ui.add_space(14.0);
 
-    card_frame(pal).show(ui, |ui| {
+    show_card(ui, pal, |ui| {
         let cur_bind = prof.get_binding(state.selected_remap_btn).cloned();
         let cur_desc = match &cur_bind {
             None => "Default (1:1 Hardware Passthrough)".to_string(),
@@ -891,10 +967,14 @@ fn render_remapper_tab(
             ui.label(RichText::new("Active Custom Bindings").size(12.0).color(pal.text_secondary));
             let mut to_clear: Option<String> = None;
             for (k, b) in &prof.bindings {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(k).strong());
                     ui.label("->");
-                    ui.label(format!("{} ({})", human_target_label(&b.target), human_modifier_label(&b.modifier)));
+                    ui.label(format!(
+                        "{} ({})",
+                        human_target_label(&b.target),
+                        human_modifier_label(&b.modifier)
+                    ));
                     if ui.small_button("Remove").clicked() {
                         to_clear = Some(k.clone());
                     }
@@ -928,7 +1008,7 @@ fn render_triggers_tab(
     let mut prof_dirty = false;
 
     ui.columns(2, |cols| {
-        card_frame(pal).show(&mut cols[0], |ui| {
+        show_card(&mut cols[0], pal, |ui| {
             section_header(ui, pal, "Left Trigger (L2)", "DualSense motorized resistance profile.");
             draw_trigger_force_profile(ui, pal, "L2", prof.l2_effect, prof.trigger_intensity);
             ui.add_space(8.0);
@@ -949,7 +1029,7 @@ fn render_triggers_tab(
                 });
         });
 
-        card_frame(pal).show(&mut cols[1], |ui| {
+        show_card(&mut cols[1], pal, |ui| {
             section_header(ui, pal, "Right Trigger (R2)", "Weapon break, bow tension, recoil, or slope.");
             draw_trigger_force_profile(ui, pal, "R2", prof.r2_effect, prof.trigger_intensity);
             ui.add_space(8.0);
@@ -973,7 +1053,7 @@ fn render_triggers_tab(
 
     ui.add_space(14.0);
 
-    card_frame(pal).show(ui, |ui| {
+    show_card(ui, pal, |ui| {
         section_header(ui, pal, "Motor Force, Lightbar & Indicator LEDs", "");
         ui.label(RichText::new("Global Trigger Force Intensity").size(12.0).color(pal.text_secondary));
         let mut int_val = prof.trigger_intensity;
@@ -1046,6 +1126,89 @@ fn render_triggers_tab(
                     });
                 }
             }
+            ui.separator();
+            ui.label(RichText::new("Custom RGB:").size(12.5).color(pal.text_secondary));
+            if ui.color_edit_button_srgb(&mut prof.lightbar_rgb).changed() {
+                prof.lightbar_mode = LightbarMode::ManualRgb;
+                prof_dirty = true;
+                supervisor.send_command(EngineCommand::SetLeds {
+                    slot: slot_idx,
+                    rgb: Some(prof.lightbar_rgb),
+                    player_leds: None,
+                    mic_led: None,
+                });
+            }
+        });
+    });
+
+    ui.add_space(14.0);
+
+    // FIX #40, #53 & #59: 2-column Trigger/Rumble slider & haptics grid using `labeled_slider`.
+    show_card(ui, pal, |ui| {
+        section_header(
+            ui,
+            pal,
+            "Analog Trigger Tuning, Rumble & Live Haptics",
+            "Fine-tune L2/R2 hair-trigger zones, game rumble strength, and actuator feedback.",
+        );
+        ui.columns(2, |cols| {
+            if labeled_slider(&mut cols[0], pal, "L2 Deadzone", &mut prof.l2_deadzone, 0.0..=0.40) {
+                prof_dirty = true;
+            }
+            if labeled_slider(
+                &mut cols[0],
+                pal,
+                "Trigger Sensitivity",
+                &mut prof.trigger_sensitivity,
+                0.50..=2.50,
+            ) {
+                prof_dirty = true;
+            }
+            cols[0].add_space(4.0);
+            if labeled_switch(
+                &mut cols[0],
+                pal,
+                "Mirror Game Rumble to Adaptive Triggers",
+                &mut prof.mirror_rumble_to_triggers,
+            ) {
+                prof_dirty = true;
+            }
+
+            if labeled_slider(&mut cols[1], pal, "R2 Deadzone", &mut prof.r2_deadzone, 0.0..=0.40) {
+                prof_dirty = true;
+            }
+            if labeled_slider(
+                &mut cols[1],
+                pal,
+                "Rumble Strength",
+                &mut prof.rumble_boost,
+                0.0..=2.0,
+            ) {
+                prof_dirty = true;
+            }
+            cols[1].add_space(4.0);
+            if labeled_switch(
+                &mut cols[1],
+                pal,
+                "Live Trigger-Pull Haptics",
+                &mut prof.trigger_haptics_enabled,
+            ) {
+                prof_dirty = true;
+            }
+            if prof.trigger_haptics_enabled {
+                cols[1].add_space(4.0);
+                if segmented_control(
+                    &mut cols[1],
+                    pal,
+                    &mut prof.trigger_haptics_balance,
+                    &[
+                        ("Balanced", HapticBalanceMode::Balanced),
+                        ("Split L/R", HapticBalanceMode::Split),
+                    ],
+                ) {
+                    prof_dirty = true;
+                }
+            }
         });
     });
 
@@ -1061,9 +1224,10 @@ fn render_audio_tab(
     ui: &mut Ui,
     pal: Palette,
     snap: &EngineUiSnapshot,
+    prof_idx: usize,
     supervisor: &auraforge_engine::EngineSupervisor,
 ) {
-    card_frame(pal).show(ui, |ui| {
+    show_card(ui, pal, |ui| {
         section_header_with_actions(
             ui,
             pal,
@@ -1081,9 +1245,11 @@ fn render_audio_tab(
         );
 
         if let Some(doc) = &snap.audio_doctor {
-            well_frame(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(&doc.actionable_summary).color(pal.text_primary));
+            show_well(ui, pal, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&doc.actionable_summary).color(pal.text_primary))
+                        .wrap(),
+                );
             });
         }
     });
@@ -1091,7 +1257,7 @@ fn render_audio_tab(
     ui.add_space(14.0);
 
     ui.columns(2, |cols| {
-        card_frame(pal).show(&mut cols[0], |ui| {
+        show_card(&mut cols[0], pal, |ui| {
             section_header(
                 ui,
                 pal,
@@ -1126,13 +1292,19 @@ fn render_audio_tab(
                 dirty = true;
             }
             ui.add_space(8.0);
-            if ui.add(egui::Slider::new(&mut cfg.bass_gain, 0.0..=3.0).text("Sub-Bass (25-95 Hz)")).changed() {
+            if labeled_slider(ui, pal, "Sub-Bass (25-95 Hz)", &mut cfg.bass_gain, 0.0..=3.0) {
                 dirty = true;
             }
-            if ui.add(egui::Slider::new(&mut cfg.mid_gain, 0.0..=3.0).text("Impact Punch (110-420 Hz)")).changed() {
+            if labeled_slider(
+                ui,
+                pal,
+                "Impact Punch (110-420 Hz)",
+                &mut cfg.mid_gain,
+                0.0..=3.0,
+            ) {
                 dirty = true;
             }
-            if ui.add(egui::Slider::new(&mut cfg.transient_gain, 0.0..=3.0).text("Transient Attack")).changed() {
+            if labeled_slider(ui, pal, "Transient Attack", &mut cfg.transient_gain, 0.0..=3.0) {
                 dirty = true;
             }
             if dirty {
@@ -1140,7 +1312,7 @@ fn render_audio_tab(
             }
         });
 
-        card_frame(pal).show(&mut cols[1], |ui| {
+        show_card(&mut cols[1], pal, |ui| {
             section_header(
                 ui,
                 pal,
@@ -1173,6 +1345,72 @@ fn render_audio_tab(
                 mic_txt,
                 if snap.windows_mic_muted == Some(true) { pal.warn } else { pal.pass },
             );
+
+            // FIX #40: Physical DualSense B16 Mic Button Action selector.
+            if let Some(base_prof) = snap.profiles.get(prof_idx) {
+                let mut prof = base_prof.clone();
+                let mut p_dirty = false;
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(
+                    RichText::new("Controller Mic Button (B16) Action")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                );
+                let mut mode_tag: u8 = match prof.b16_mic_action {
+                    MicButtonAction::ControllerHardwareOnly => 0,
+                    MicButtonAction::ToggleWindowsDefaultMicMute => 1,
+                    MicButtonAction::PushToTalkKey(_) => 2,
+                };
+                if segmented_control(
+                    ui,
+                    pal,
+                    &mut mode_tag,
+                    &[
+                        ("Pad Hardware Only", 0),
+                        ("Mute Windows Mic", 1),
+                        ("Push-to-Talk Key", 2),
+                    ],
+                ) {
+                    prof.b16_mic_action = match mode_tag {
+                        1 => MicButtonAction::ToggleWindowsDefaultMicMute,
+                        2 => MicButtonAction::PushToTalkKey(KeyTarget::Ctrl),
+                        _ => MicButtonAction::ControllerHardwareOnly,
+                    };
+                    p_dirty = true;
+                }
+                if let MicButtonAction::PushToTalkKey(cur_key) = prof.b16_mic_action {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("PTT Key:").size(12.0).color(pal.text_secondary));
+                        egui::ComboBox::from_id_salt("b16_ptt_key_cb")
+                            .selected_text(format!("{cur_key:?}"))
+                            .show_ui(ui, |ui| {
+                                for k in [
+                                    KeyTarget::Ctrl,
+                                    KeyTarget::Shift,
+                                    KeyTarget::Space,
+                                    KeyTarget::Tab,
+                                    KeyTarget::E,
+                                    KeyTarget::R,
+                                    KeyTarget::F,
+                                ] {
+                                    if ui.selectable_label(cur_key == k, format!("{k:?}")).clicked()
+                                    {
+                                        prof.b16_mic_action = MicButtonAction::PushToTalkKey(k);
+                                        p_dirty = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+                if p_dirty {
+                    supervisor.send_command(EngineCommand::UpdateProfile {
+                        profile_idx: prof_idx,
+                        profile: prof,
+                    });
+                }
+            }
         });
     });
 }
@@ -1205,7 +1443,7 @@ fn render_diagnostics_tab(
                     .get(s.active_profile_idx)
                     .map(|p| p.left_stick.deadzone as f32)
                     .unwrap_or(0.08);
-                card_frame(pal).show(ui, |ui| {
+                show_card(ui, pal, |ui| {
                     section_header_with_actions(
                         ui,
                         pal,
@@ -1225,31 +1463,52 @@ fn render_diagnostics_tab(
                         },
                     );
 
-                    ui.horizontal_wrapped(|ui| {
-                        draw_stick_polar_radar(
-                            ui, pal, "L3", "LEFT STICK", s.left_radar.raw_x, s.left_radar.raw_y,
-                            s.left_radar.shaped_x, s.left_radar.shaped_y, &s.left_radar.bins_36,
-                            &s.left_radar.trace_points, dz,
-                        );
-                        draw_stick_polar_radar(
-                            ui, pal, "R3", "RIGHT STICK", s.right_radar.raw_x, s.right_radar.raw_y,
-                            s.right_radar.shaped_x, s.right_radar.shaped_y, &s.right_radar.bins_36,
-                            &s.right_radar.trace_points, dz,
-                        );
-                        ui.vertical(|ui| {
-                            draw_center_drift_lens(ui, pal, s, dz);
-                            ui.add_space(6.0);
-                            draw_imu_horizon_and_touchpad(ui, pal, s);
+                    if ui.available_width() >= 820.0 {
+                        ui.horizontal_top(|ui| {
+                            draw_stick_polar_radar(
+                                ui, pal, "L3", "LEFT STICK", s.left_radar.raw_x, s.left_radar.raw_y,
+                                s.left_radar.shaped_x, s.left_radar.shaped_y, &s.left_radar.bins_36,
+                                &s.left_radar.trace_points, dz,
+                            );
+                            draw_stick_polar_radar(
+                                ui, pal, "R3", "RIGHT STICK", s.right_radar.raw_x, s.right_radar.raw_y,
+                                s.right_radar.shaped_x, s.right_radar.shaped_y, &s.right_radar.bins_36,
+                                &s.right_radar.trace_points, dz,
+                            );
+                            ui.vertical(|ui| {
+                                draw_center_drift_lens(ui, pal, s, dz);
+                                ui.add_space(6.0);
+                                draw_imu_horizon_and_touchpad(ui, pal, s);
+                            });
                         });
-                    });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_stick_polar_radar(
+                                ui, pal, "L3", "LEFT STICK", s.left_radar.raw_x, s.left_radar.raw_y,
+                                s.left_radar.shaped_x, s.left_radar.shaped_y, &s.left_radar.bins_36,
+                                &s.left_radar.trace_points, dz,
+                            );
+                            draw_stick_polar_radar(
+                                ui, pal, "R3", "RIGHT STICK", s.right_radar.raw_x, s.right_radar.raw_y,
+                                s.right_radar.shaped_x, s.right_radar.shaped_y, &s.right_radar.bins_36,
+                                &s.right_radar.trace_points, dz,
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            draw_center_drift_lens(ui, pal, s, dz);
+                        });
+                        ui.add_space(6.0);
+                        draw_imu_horizon_and_touchpad(ui, pal, s);
+                    }
                     ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        draw_drift_oscilloscope(ui, pal, s);
-                        draw_polling_jitter_scope(ui, pal, s);
+                    ui.columns(2, |cols| {
+                        draw_drift_oscilloscope(&mut cols[0], pal, s);
+                        draw_polling_jitter_scope(&mut cols[1], pal, s);
                     });
                 });
             } else {
-                card_frame(pal).show(ui, |ui| {
+                show_card(ui, pal, |ui| {
                     section_header(
                         ui,
                         pal,
@@ -1261,7 +1520,7 @@ fn render_diagnostics_tab(
         }
 
         DiagSubTab::HardwareCalib => {
-            card_frame(pal).show(ui, |ui| {
+            show_card(ui, pal, |ui| {
                 section_header(
                     ui,
                     pal,
@@ -1269,10 +1528,18 @@ fn render_diagnostics_tab(
                     "Stage 1 writes to temporary RAM (reverts on unplug). Stage 2 commits permanent NVS flash after verification & double confirmation.",
                 );
                 if let Some(s) = slot {
-                    ui.monospace(format!(
-                        "Active Stage: {:?}  •  Recommended Deadzone: {}%  •  {}",
-                        s.stick_calibration_stage, s.recommended_deadzone_pct, s.status_message
-                    ));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Active Stage: {:?}  •  Recommended Deadzone: {}%  •  {}",
+                                s.stick_calibration_stage,
+                                s.recommended_deadzone_pct,
+                                s.status_message
+                            ))
+                            .monospace(),
+                        )
+                        .wrap(),
+                    );
                     ui.add_space(10.0);
                     // FIX #36 & #42: Add missing Record Center Sample step and safety-lock permanent NVS flash.
                     ui.horizontal_wrapped(|ui| {
@@ -1339,20 +1606,34 @@ fn render_diagnostics_tab(
         }
 
         DiagSubTab::QcReports => {
-            card_frame(pal).show(ui, |ui| {
+            show_card(ui, pal, |ui| {
                 section_header(
                     ui,
                     pal,
                     "Offline Vector SVG QC Certificates",
                     "Exports self-contained HTML5 + SVG Polar Radars, JSON, and TXT repair tickets.",
                 );
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Shop:");
-                    ui.text_edit_singleline(&mut state.shop_name);
-                    ui.label("Tech:");
-                    ui.text_edit_singleline(&mut state.technician);
-                    ui.label("Ticket:");
-                    ui.text_edit_singleline(&mut state.ticket_id);
+                ui.columns(3, |cols| {
+                    cols[0].label(RichText::new("Shop").size(12.0).color(pal.text_secondary));
+                    let w0 = cols[0].available_width().max(70.0);
+                    cols[0].add_sized(
+                        Vec2::new(w0, 28.0),
+                        egui::TextEdit::singleline(&mut state.shop_name),
+                    );
+
+                    cols[1].label(RichText::new("Technician").size(12.0).color(pal.text_secondary));
+                    let w1 = cols[1].available_width().max(70.0);
+                    cols[1].add_sized(
+                        Vec2::new(w1, 28.0),
+                        egui::TextEdit::singleline(&mut state.technician),
+                    );
+
+                    cols[2].label(RichText::new("Ticket / Customer").size(12.0).color(pal.text_secondary));
+                    let w2 = cols[2].available_width().max(70.0);
+                    cols[2].add_sized(
+                        Vec2::new(w2, 28.0),
+                        egui::TextEdit::singleline(&mut state.ticket_id),
+                    );
                 });
                 ui.add_space(10.0);
                 labeled_switch(
@@ -1394,7 +1675,12 @@ fn render_diagnostics_tab(
 
                 if let Some(path) = &snap.last_exported_qc_html {
                     ui.add_space(8.0);
-                    ui.monospace(format!("Latest Certificate: {path}"));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Latest Certificate: {path}")).monospace(),
+                        )
+                        .wrap(),
+                    );
                 }
 
                 if let Some(s) = slot {
@@ -1415,6 +1701,97 @@ fn render_diagnostics_tab(
     }
 }
 
+fn ui_font_scale(ui: &Ui) -> f32 {
+    let body_sz = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map(|f| f.size)
+        .unwrap_or(13.5);
+    (body_sz / 13.5).clamp(0.85, 1.45)
+}
+
+fn render_stick_shaping_card(
+    ui: &mut Ui,
+    pal: Palette,
+    title: &str,
+    subtitle: &str,
+    short_label: &str,
+    stick: &mut auraforge_protocol::math::StickShapingParams,
+) -> bool {
+    let mut dirty = false;
+    show_card(ui, pal, |ui| {
+        section_header(ui, pal, title, subtitle);
+        let inner_w = ui.available_width();
+        let scale = ui_font_scale(ui);
+        let curve_opts = [
+            ("Linear", StickCurve::Linear),
+            ("Enhanced", StickCurve::Enhanced),
+            ("Quad", StickCurve::Quadratic),
+            ("Instant", StickCurve::Instant),
+        ];
+
+        // FIX #59: Place transfer curve side-by-side when wide, or stack below on narrow / zoomed
+        // windows, clamping the slider column strictly with `labeled_slider`.
+        if inner_w >= 470.0 * scale {
+            let left_col_w = (inner_w - 172.0).max(200.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_col_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(left_col_w);
+                        if labeled_slider(ui, pal, "Deadzone", &mut stick.deadzone, 0.0..=0.40) {
+                            dirty = true;
+                        }
+                        if labeled_slider(
+                            ui,
+                            pal,
+                            "Anti-Deadzone",
+                            &mut stick.anti_deadzone,
+                            0.0..=0.35,
+                        ) {
+                            dirty = true;
+                        }
+                        if labeled_slider(ui, pal, "Sensitivity", &mut stick.sensitivity, 0.5..=2.0)
+                        {
+                            dirty = true;
+                        }
+                        if labeled_slider(ui, pal, "Max Zone", &mut stick.max_zone, 0.60..=1.0) {
+                            dirty = true;
+                        }
+                        ui.add_space(4.0);
+                        if segmented_control(ui, pal, &mut stick.curve, &curve_opts) {
+                            dirty = true;
+                        }
+                    },
+                );
+                draw_stick_transfer_curve(ui, pal, short_label, stick);
+            });
+        } else {
+            if labeled_slider(ui, pal, "Deadzone", &mut stick.deadzone, 0.0..=0.40) {
+                dirty = true;
+            }
+            if labeled_slider(ui, pal, "Anti-Deadzone", &mut stick.anti_deadzone, 0.0..=0.35) {
+                dirty = true;
+            }
+            if labeled_slider(ui, pal, "Sensitivity", &mut stick.sensitivity, 0.5..=2.0) {
+                dirty = true;
+            }
+            if labeled_slider(ui, pal, "Max Zone", &mut stick.max_zone, 0.60..=1.0) {
+                dirty = true;
+            }
+            ui.add_space(4.0);
+            if segmented_control(ui, pal, &mut stick.curve, &curve_opts) {
+                dirty = true;
+            }
+            ui.add_space(6.0);
+            draw_stick_transfer_curve(ui, pal, short_label, stick);
+        }
+    });
+    dirty
+}
+
 fn render_settings_tab(
     ui: &mut Ui,
     pal: Palette,
@@ -1423,11 +1800,13 @@ fn render_settings_tab(
     supervisor: &auraforge_engine::EngineSupervisor,
     theme_cfg: &mut UiThemeConfig,
     state: &mut AppUiState,
-) -> bool {
+) -> (bool, Option<bool>) {
     let mut theme_changed = false;
+    let mut pending_import_xml: Option<bool> = None;
+    let scale = ui_font_scale(ui);
 
     ui.columns(2, |cols| {
-        card_frame(pal).show(&mut cols[0], |ui| {
+        show_card(&mut cols[0], pal, |ui| {
             section_header(
                 ui,
                 pal,
@@ -1453,7 +1832,11 @@ fn render_settings_tab(
             });
             if theme_cfg.accent_choice == AccentChoice::CustomHex {
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut state.custom_hex_draft);
+                    let hex_w = (ui.available_width() - 82.0 * scale).max(70.0);
+                    ui.add_sized(
+                        Vec2::new(hex_w, 28.0),
+                        egui::TextEdit::singleline(&mut state.custom_hex_draft),
+                    );
                     if ui.button("Apply").clicked() {
                         theme_cfg.custom_accent_hex = state.custom_hex_draft.clone();
                         theme_changed = true;
@@ -1461,30 +1844,37 @@ fn render_settings_tab(
                 });
             }
             ui.add_space(8.0);
-            if ui.add(egui::Slider::new(&mut theme_cfg.text_scale, 0.85..=1.30).text("UI Scale")).changed() {
+            if labeled_slider(ui, pal, "UI Scale", &mut theme_cfg.text_scale, 0.85..=1.30) {
                 theme_changed = true;
             }
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "Contrast Verified: Text {:.1}:1  •  Accent {:.1}:1",
-                    contrast_ratio(pal.text_primary, pal.panel),
-                    contrast_ratio(pal.accent, pal.panel)
-                ))
-                .size(11.5)
-                .color(pal.text_secondary),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Contrast Verified: Text {:.1}:1  •  Accent {:.1}:1",
+                        contrast_ratio(pal.text_primary, pal.panel),
+                        contrast_ratio(pal.accent, pal.panel)
+                    ))
+                    .size(11.5)
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
             );
         });
 
-        card_frame(pal).show(&mut cols[1], |ui| {
+        show_card(&mut cols[1], pal, |ui| {
             section_header(
                 ui,
                 pal,
-                "Profiles & Game Auto-Switching",
-                "Create profiles and link game executables (e.g. eldenring.exe).",
+                "Profiles, Imports & Game Auto-Switching",
+                "Create or import DS4Windows/DSX profiles and link game executables.",
             );
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut state.new_profile_name);
+                let edit_w = (ui.available_width() - 138.0 * scale).max(75.0);
+                ui.add_sized(
+                    Vec2::new(edit_w, 32.0),
+                    egui::TextEdit::singleline(&mut state.new_profile_name),
+                );
                 if primary_button(ui, pal, "Create Profile").clicked() {
                     supervisor.send_command(EngineCommand::CreateProfile {
                         name: state.new_profile_name.clone(),
@@ -1492,28 +1882,50 @@ fn render_settings_tab(
                     state.new_profile_name.clear();
                 }
             });
-            if snap.profiles.len() > 1 {
-                ui.add_space(6.0);
-                if danger_button(ui, pal, "Delete Active Profile").clicked() {
-                    supervisor.send_command(EngineCommand::DeleteProfile { profile_idx: prof_idx });
+
+            // FIX #39 & #60: Trigger modal Win32 file picker owned by AURAForge's main HWND.
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Import DS4Windows (.xml)").clicked() {
+                    pending_import_xml = Some(true);
                 }
-            }
+                if ui.button("Import DSX / JSON (.json)").clicked() {
+                    pending_import_xml = Some(false);
+                }
+                if snap.profiles.len() > 1
+                    && danger_button(ui, pal, "Delete Active Profile").clicked()
+                {
+                    supervisor.send_command(EngineCommand::DeleteProfile {
+                        profile_idx: prof_idx,
+                    });
+                }
+            });
 
             if let Some(base_prof) = snap.profiles.get(prof_idx) {
                 let mut prof = base_prof.clone();
                 let mut dirty = false;
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new(format!("Auto-Switch Executables for '{}'", prof.name))
-                        .size(12.0)
-                        .color(pal.text_secondary),
+                ui.add_space(10.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Auto-Switch Executables for '{}'", prof.name))
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    )
+                    .wrap(),
                 );
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut state.linked_exe_draft);
+                    let exe_w = (ui.available_width() - 98.0 * scale).max(75.0);
+                    ui.add_sized(
+                        Vec2::new(exe_w, 28.0),
+                        egui::TextEdit::singleline(&mut state.linked_exe_draft),
+                    );
                     if ui.button("Link .exe").clicked() {
                         let clean = state.linked_exe_draft.trim().to_string();
                         if !clean.is_empty()
-                            && !prof.linked_executables.iter().any(|e| e.eq_ignore_ascii_case(&clean))
+                            && !prof
+                                .linked_executables
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(&clean))
                         {
                             prof.linked_executables.push(clean);
                             state.linked_exe_draft.clear();
@@ -1524,15 +1936,78 @@ fn render_settings_tab(
                 if !prof.linked_executables.is_empty() {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for exe in &prof.linked_executables {
-                            status_pill(ui, pal, exe, pal.accent);
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, exe) in prof.linked_executables.iter().enumerate() {
+                            let badge = egui::Button::new(
+                                RichText::new(format!("{exe}  x"))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.accent_soft)
+                            .stroke(Stroke::new(1.0, pal.accent));
+                            if ui.add(badge).clicked() {
+                                remove_idx = Some(idx);
+                            }
                         }
-                        if ui.small_button("Clear").clicked() {
+                        if let Some(rm) = remove_idx {
+                            prof.linked_executables.remove(rm);
+                            dirty = true;
+                        }
+                        if ui.small_button("Clear All").clicked() {
                             prof.linked_executables.clear();
                             dirty = true;
                         }
                     });
                 }
+
+                // FIX #34, #53 & #59: Stack switches & `labeled_slider` vertically inside half-width card.
+                ui.add_space(10.0);
+                ui.separator();
+                if labeled_switch(
+                    ui,
+                    pal,
+                    "PS + D-Pad In-Game Chords",
+                    &mut prof.ps_chord_shortcuts,
+                ) {
+                    dirty = true;
+                }
+                if labeled_switch(
+                    ui,
+                    pal,
+                    "Share + D-Pad Media Keys",
+                    &mut prof.shift_share_media,
+                ) {
+                    dirty = true;
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Allowed Transport")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                );
+                if segmented_control(
+                    ui,
+                    pal,
+                    &mut prof.transport_preference,
+                    &[
+                        ("Any (USB + BT)", TransportPreference::Any),
+                        ("Wired USB Only", TransportPreference::UsbOnly),
+                        ("Bluetooth Only", TransportPreference::BluetoothOnly),
+                    ],
+                ) {
+                    dirty = true;
+                }
+                ui.add_space(6.0);
+                if labeled_slider(
+                    ui,
+                    pal,
+                    "BT Idle Auto-Off (minutes, 0 = Off)",
+                    &mut prof.idle_disconnect_min,
+                    0..=60,
+                ) {
+                    dirty = true;
+                }
+
                 if dirty {
                     supervisor.send_command(EngineCommand::UpdateProfile {
                         profile_idx: prof_idx,
@@ -1545,38 +2020,366 @@ fn render_settings_tab(
 
     ui.add_space(14.0);
 
-    card_frame(pal).show(ui, |ui| {
+    show_card(ui, pal, |ui| {
         section_header(
             ui,
             pal,
-            "My Controllers (Remembered Hardware)",
-            "Custom nicknames persist offline by controller MAC address.",
+            "My Controllers (Remembered Hardware & Default Profiles)",
+            "Save custom nicknames and distinct default profiles for Wired USB vs Bluetooth.",
         );
         if snap.known_controllers.is_empty() {
-            ui.label(
-                RichText::new("No controllers registered yet. Connect any Sony controller once to save its profile.")
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "No controllers registered yet. Connect any Sony controller once to configure its USB and Bluetooth defaults.",
+                    )
                     .color(pal.text_secondary),
+                )
+                .wrap(),
             );
         }
         for rec in &snap.known_controllers {
+            let is_live_connected = snap.connected_slots.iter().any(|s| s.id_key == rec.id_key);
+            let hw_tag = if rec.board_revision.is_empty()
+                || rec.board_revision.eq_ignore_ascii_case("N/A")
+                || rec.board_revision.eq_ignore_ascii_case("Unknown")
+            {
+                rec.last_transport.as_str()
+            } else {
+                rec.board_revision.as_str()
+            };
             let draft = state
                 .nickname_drafts
                 .entry(rec.id_key.clone())
                 .or_insert_with(|| rec.nickname.clone());
-            ui.horizontal(|ui| {
-                ui.monospace(format!("{}  [{}]", rec.id_key, rec.board_revision));
-                ui.text_edit_singleline(draft);
-                if ui.button("Save Name").clicked() {
-                    supervisor.send_command(EngineCommand::RenameKnownController {
-                        id_key: rec.id_key.clone(),
-                        nickname: draft.clone(),
+
+            show_well(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.monospace(format!("{}  [{}]", rec.id_key, hw_tag));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !is_live_connected && ui.small_button("Forget").clicked() {
+                            supervisor.send_command(EngineCommand::ForgetKnownController {
+                                id_key: rec.id_key.clone(),
+                            });
+                        }
                     });
-                }
+                });
+                ui.add_space(4.0);
+                ui.columns(3, |cols| {
+                    cols[0].horizontal(|ui| {
+                        let name_w = (ui.available_width() - 68.0 * scale).max(60.0);
+                        ui.add_sized(
+                            Vec2::new(name_w, 26.0),
+                            egui::TextEdit::singleline(draft),
+                        );
+                        if ui.button("Save").clicked() {
+                            supervisor.send_command(EngineCommand::RenameKnownController {
+                                id_key: rec.id_key.clone(),
+                                nickname: draft.clone(),
+                            });
+                        }
+                    });
+
+                    let cur_usb = rec.preferred_usb_profile.as_deref().unwrap_or("None");
+                    cols[1].horizontal(|ui| {
+                        ui.label(RichText::new("USB:").size(12.0).color(pal.text_secondary));
+                        let cb_w = (ui.available_width() - 10.0).clamp(60.0, 185.0);
+                        egui::ComboBox::from_id_salt(format!("usb_pref_{}", rec.id_key))
+                            .width(cb_w)
+                            .selected_text(cur_usb)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(rec.preferred_usb_profile.is_none(), "None")
+                                    .clicked()
+                                {
+                                    supervisor.send_command(
+                                        EngineCommand::SetControllerPreferredProfiles {
+                                            id_key: rec.id_key.clone(),
+                                            usb_profile: None,
+                                            bt_profile: rec.preferred_bt_profile.clone(),
+                                        },
+                                    );
+                                }
+                                for p in &snap.profiles {
+                                    let sel = rec.preferred_usb_profile.as_deref()
+                                        == Some(p.name.as_str());
+                                    if ui.selectable_label(sel, &p.name).clicked() {
+                                        supervisor.send_command(
+                                            EngineCommand::SetControllerPreferredProfiles {
+                                                id_key: rec.id_key.clone(),
+                                                usb_profile: Some(p.name.clone()),
+                                                bt_profile: rec.preferred_bt_profile.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                            });
+                    });
+
+                    let cur_bt = rec.preferred_bt_profile.as_deref().unwrap_or("None");
+                    cols[2].horizontal(|ui| {
+                        ui.label(RichText::new("BT:").size(12.0).color(pal.text_secondary));
+                        let cb_w = (ui.available_width() - 10.0).clamp(60.0, 185.0);
+                        egui::ComboBox::from_id_salt(format!("bt_pref_{}", rec.id_key))
+                            .width(cb_w)
+                            .selected_text(cur_bt)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(rec.preferred_bt_profile.is_none(), "None")
+                                    .clicked()
+                                {
+                                    supervisor.send_command(
+                                        EngineCommand::SetControllerPreferredProfiles {
+                                            id_key: rec.id_key.clone(),
+                                            usb_profile: rec.preferred_usb_profile.clone(),
+                                            bt_profile: None,
+                                        },
+                                    );
+                                }
+                                for p in &snap.profiles {
+                                    let sel = rec.preferred_bt_profile.as_deref()
+                                        == Some(p.name.as_str());
+                                    if ui.selectable_label(sel, &p.name).clicked() {
+                                        supervisor.send_command(
+                                            EngineCommand::SetControllerPreferredProfiles {
+                                                id_key: rec.id_key.clone(),
+                                                usb_profile: rec.preferred_usb_profile.clone(),
+                                                bt_profile: Some(p.name.clone()),
+                                            },
+                                        );
+                                    }
+                                }
+                            });
+                    });
+                });
             });
+            ui.add_space(6.0);
         }
     });
 
-    theme_changed
+    (theme_changed, pending_import_xml)
+}
+
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: *mut c_void,
+    h_instance: *mut c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *const c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+/// FIX #60: Opens the Win32 file picker modally on the UI thread with `hwnd_owner` set to
+/// AURAForge's main `HWND`, giving the picker immediate foreground focus and blocking clicks
+/// on AURAForge behind it until the user chooses a file or cancels.
+pub fn open_modal_profile_import_dialog(owner_hwnd: *mut c_void, xml_mode: bool) -> Option<PathBuf> {
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+    let filter_str = if xml_mode {
+        "DS4Windows Profile (*.xml)\0*.xml\0All Files (*.*)\0*.*\0\0"
+    } else {
+        "DSX / AURAForge Profile (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+    };
+    let title_str = if xml_mode {
+        "Import DS4Windows XML Profile\0"
+    } else {
+        "Import DSX or AURAForge JSON Profile\0"
+    };
+    let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
+    let title_w: Vec<u16> = title_str.encode_utf16().collect();
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
+    ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = owner_hwnd;
+    ofn.lpstr_filter = filter_w.as_ptr();
+    ofn.n_filter_index = 1;
+    ofn.lpstr_file = file_buf.as_mut_ptr();
+    ofn.n_max_file = file_buf.len() as u32;
+    ofn.lpstr_title = title_w.as_ptr();
+    ofn.flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+
+    let picked = unsafe { GetOpenFileNameW(&mut ofn) };
+    let result = if picked != 0 {
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        (end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+    } else {
+        None
+    };
+
+    if hr == 0 || hr == 1 {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::apply_unslop_style;
+    use auraforge_engine::qc_reports::QcCertificate;
+    use auraforge_engine::supervisor::KnownControllerRecord;
+
+    #[test]
+    fn all_seven_tabs_and_subtabs_shrink_cleanly_at_100_and_125_ui_scale() {
+        let tmp_dir = std::env::temp_dir().join("auraforge_gui_resize_all_tabs_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut sup = auraforge_engine::EngineSupervisor::start_with_appdata_dir(tmp_dir.clone());
+        let mut snap = (*sup.snapshot()).clone();
+
+        let mut dummy_slot =
+            QcCertificate::build_untested_placeholder(RepairShopMetadata::default()).slot;
+        dummy_slot.transport_hint =
+            "USB & Bluetooth Both Enumerated: Toggle Bluetooth off briefly to switch.".to_string();
+        snap.connected_slots = vec![dummy_slot];
+        snap.known_controllers = vec![KnownControllerRecord {
+            id_key: "02:00:11:22:33:01".to_string(),
+            nickname: "Primary DualSense".to_string(),
+            model_name: "Sony DualSense".to_string(),
+            board_revision: "BDM-050".to_string(),
+            firmware_str: "0x0110002A".to_string(),
+            preferred_usb_profile: Some("Default (Xbox 360)".to_string()),
+            preferred_bt_profile: None,
+            last_transport: "USB".to_string(),
+            last_battery_pct: 85,
+            last_seen_unix_sec: 1,
+        }];
+        if let Some(p0) = snap.profiles.first_mut() {
+            p0.gyro.flick_stick_enabled = true;
+            p0.trigger_haptics_enabled = true;
+            p0.b16_mic_action = MicButtonAction::PushToTalkKey(KeyTarget::Ctrl);
+            p0.linked_executables =
+                vec!["eldenring.exe".to_string(), "cyberpunk2077.exe".to_string()];
+            p0.set_binding(
+                PhysicalButton::EdgePaddleRight,
+                Some(ButtonBinding {
+                    target: RemapTarget::Keyboard(KeyTarget::Space),
+                    modifier: BindingModifier::Hold,
+                }),
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let mut state = AppUiState::default();
+
+        let all_views = [
+            (WorkspaceTab::Overview, DiagSubTab::LiveBench),
+            (WorkspaceTab::SticksGyro, DiagSubTab::LiveBench),
+            (WorkspaceTab::Remapper, DiagSubTab::LiveBench),
+            (WorkspaceTab::Triggers, DiagSubTab::LiveBench),
+            (WorkspaceTab::Audio, DiagSubTab::LiveBench),
+            (WorkspaceTab::Diagnostics, DiagSubTab::LiveBench),
+            (WorkspaceTab::Diagnostics, DiagSubTab::HardwareCalib),
+            (WorkspaceTab::Diagnostics, DiagSubTab::QcReports),
+            (WorkspaceTab::Settings, DiagSubTab::LiveBench),
+        ];
+
+        for scale in [1.0_f32, 1.25_f32] {
+            let mut theme_cfg = UiThemeConfig {
+                text_scale: scale,
+                ..UiThemeConfig::default()
+            };
+            let pal = apply_unslop_style(&ctx, &theme_cfg);
+
+            for (tab, sub) in all_views {
+                state.active_tab = tab;
+                state.diag_sub_tab = sub;
+
+                // Frame 1: Maximized (1920 x 1080)
+                let mut raw_max = egui::RawInput::default();
+                raw_max.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1920.0, 1080.0),
+                ));
+                let mut out_max = ctx.run_ui(raw_max, |root_ui| {
+                    let _ = render_workspace_ui(
+                        root_ui,
+                        pal,
+                        &snap,
+                        &sup,
+                        &mut state,
+                        &mut theme_cfg,
+                    );
+                });
+                out_max.textures_delta.clear();
+
+                // Frames 2 & 3: Restored immediately to minimum window size (1060 x 680)
+                for pass in 1..=2 {
+                    let mut raw_min = egui::RawInput::default();
+                    raw_min.screen_rect = Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1060.0, 680.0),
+                    ));
+                    let mut out_min = ctx.run_ui(raw_min, |root_ui| {
+                        let _ = render_workspace_ui(
+                            root_ui,
+                            pal,
+                            &snap,
+                            &sup,
+                            &mut state,
+                            &mut theme_cfg,
+                        );
+                    });
+                    out_min.textures_delta.clear();
+
+                    assert!(
+                        state.last_scroll_content_rect.max.x <= state.last_panel_max_x + 1.0,
+                        "View ({tab:?}, {sub:?}) at scale {scale} pass {pass} overflowed panel right edge: max.x={} > panel_max_x={}",
+                        state.last_scroll_content_rect.max.x,
+                        state.last_panel_max_x
+                    );
+                    assert!(
+                        (state.last_scroll_content_rect.max.x - state.last_panel_max_x).abs() <= 2.0,
+                        "View ({tab:?}, {sub:?}) at scale {scale} pass {pass} not flush with header right edge: max.x={} vs panel_max_x={}",
+                        state.last_scroll_content_rect.max.x,
+                        state.last_panel_max_x
+                    );
+                }
+            }
+        }
+
+        sup.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
 
 fn draw_bar(ui: &mut Ui, pal: Palette, label: &str, frac: f32, value_txt: &str) {

@@ -12,14 +12,29 @@ use std::time::Instant;
 
 use auraforge_protocol::calibration::FeatureReportOp;
 use auraforge_protocol::ds4::{
-    parse_ds4_input, Ds4InputFrame, Ds4OutputState, DS4_DONGLE_PID, DS4_V1_PID, DS4_V2_PID,
+    parse_ds4_input, parse_ds4_usb_mac_0x12, Ds4InputFrame, Ds4OutputState, DS4_DONGLE_PID,
+    DS4_V1_PID, DS4_V2_PID,
 };
 use auraforge_protocol::dualsense::{
     parse_dualsense_input, parse_pairing_mac_0x09, verify_bt_packet_crc32, BatteryState,
     DualSenseDecodeError, DualSenseFirmwareInfo, DualSenseInputFrame, DualSenseOutputState,
     ImuCalibration, BT_FEATURE_CRC_SEED, DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID,
 };
-use auraforge_protocol::math::{SensorClockJitterTracker, SensorClockSample};
+use auraforge_protocol::math::{
+    hid_path_to_instance_id, SensorClockJitterTracker, SensorClockSample,
+};
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Locate_DevNodeW(pdn_dev_inst: *mut u32, p_device_id: *const u16, ul_flags: u32) -> u32;
+    fn CM_Get_Parent(pdn_dev_inst: *mut u32, dn_dev_inst: u32, ul_flags: u32) -> u32;
+    fn CM_Get_Device_IDW(
+        dn_dev_inst: u32,
+        buffer: *mut u16,
+        buffer_len: u32,
+        ul_flags: u32,
+    ) -> u32;
+}
 use hidapi::{HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
 
@@ -154,6 +169,157 @@ pub fn is_bluetooth_hid_path(path_lower: &str) -> bool {
     path_lower.contains("bthenum") || path_lower.contains("00001124")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PnpBusKind {
+    PhysicalHardware,
+    VirtualSoftware,
+    Intermediate,
+}
+
+/// FIX #58: Classifies a Windows PnP ancestor while walking up from `HID\...` to `HTREE\ROOT\0`.
+/// Physical USB pads always hit `USB\ROOT_HUB...`, `USB4\...`, `PCI\...`, or `ACPI\...` before
+/// `ROOT\ACPI_HAL\0000`; physical Bluetooth pads hit `BTHENUM\...` / `BTH\...`; virtual ViGEmBus
+/// pads jump straight from a synthetic `USB\VID_...` node to `ROOT\SYSTEM\...` (or `SWD\`/`UMB\`).
+pub fn classify_pnp_ancestor(instance_id: &str) -> PnpBusKind {
+    let up = instance_id.trim().to_ascii_uppercase();
+    if up.is_empty() || up.starts_with("HTREE\\") {
+        return PnpBusKind::Intermediate;
+    }
+    if up.contains("VIGEM") || up.contains("VIRTUALPAD") || up.contains("VJOY") {
+        return PnpBusKind::VirtualSoftware;
+    }
+    if up.starts_with("USB\\ROOT_HUB")
+        || up.starts_with("USB4\\")
+        || up.starts_with("PCI\\")
+        || up.starts_with("BTH\\")
+        || up.starts_with("BTHENUM\\")
+        || up.starts_with("BTHLE\\")
+        || up.starts_with("BTHLEDEVICE\\")
+        || up.starts_with("ACPI\\")
+        || up.starts_with("ACPI_HAL\\")
+        || up.starts_with("ROOT\\ACPI_HAL\\")
+    {
+        return PnpBusKind::PhysicalHardware;
+    }
+    if up.starts_with("ROOT\\") || up.starts_with("SWD\\") || up.starts_with("UMB\\") {
+        return PnpBusKind::VirtualSoftware;
+    }
+    PnpBusKind::Intermediate
+}
+
+/// FIX #58: Walks the Windows PnP parent chain via `cfgmgr32` so virtual ViGEmBus DualShock 4
+/// targets (`VID_054C&PID_05C4` under `ROOT\SYSTEM\...`) are never mistaken for physical pads.
+pub fn has_virtual_pnp_ancestor(hid_device_path: &str) -> bool {
+    let inst = hid_path_to_instance_id(hid_device_path);
+    if inst.is_empty() {
+        return false;
+    }
+    match classify_pnp_ancestor(&inst) {
+        PnpBusKind::VirtualSoftware => return true,
+        PnpBusKind::PhysicalHardware => return false,
+        PnpBusKind::Intermediate => {}
+    }
+    let inst_w: Vec<u16> = inst.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cur_node: u32 = 0;
+    if unsafe { CM_Locate_DevNodeW(&mut cur_node, inst_w.as_ptr(), 0) } != 0 {
+        return false;
+    }
+    let mut buf = [0u16; 512];
+    for _ in 0..16 {
+        let mut parent_node: u32 = 0;
+        if unsafe { CM_Get_Parent(&mut parent_node, cur_node, 0) } != 0 {
+            break;
+        }
+        buf.fill(0);
+        if unsafe { CM_Get_Device_IDW(parent_node, buf.as_mut_ptr(), buf.len() as u32, 0) } != 0 {
+            break;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let parent_id = String::from_utf16_lossy(&buf[..nul]);
+        if parent_id.trim().to_ascii_uppercase().starts_with("HTREE\\") {
+            return false;
+        }
+        match classify_pnp_ancestor(&parent_id) {
+            PnpBusKind::PhysicalHardware => return false,
+            PnpBusKind::VirtualSoftware => return true,
+            PnpBusKind::Intermediate => cur_node = parent_node,
+        }
+    }
+    false
+}
+
+fn extract_12hex_mac_from_instance(inst: &str) -> Option<String> {
+    let tail = inst.rsplit('\\').next()?;
+    for token in tail.split(['&', '_']) {
+        if token.len() == 12
+            && token.chars().all(|c| c.is_ascii_hexdigit())
+            && !token.chars().all(|c| c == '0')
+        {
+            if let Some(mac) = format_mac_colon(token) {
+                return Some(mac);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `XX:XX:XX:XX:XX:XX` from a Bluetooth `HID\...` path or its `BTHENUM\...` PnP parent.
+pub fn extract_bt_mac_from_hid_path(device_path: &str) -> Option<String> {
+    if !is_bluetooth_hid_path(&device_path.to_ascii_lowercase()) {
+        return None;
+    }
+    let inst = hid_path_to_instance_id(device_path);
+    if let Some(mac) = extract_12hex_mac_from_instance(&inst) {
+        return Some(mac);
+    }
+    let inst_w: Vec<u16> = inst.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cur_node: u32 = 0;
+    if unsafe { CM_Locate_DevNodeW(&mut cur_node, inst_w.as_ptr(), 0) } != 0 {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    for _ in 0..3 {
+        let mut parent_node: u32 = 0;
+        if unsafe { CM_Get_Parent(&mut parent_node, cur_node, 0) } != 0 {
+            break;
+        }
+        buf.fill(0);
+        if unsafe { CM_Get_Device_IDW(parent_node, buf.as_mut_ptr(), buf.len() as u32, 0) } != 0 {
+            break;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let parent_id = String::from_utf16_lossy(&buf[..nul]);
+        if let Some(mac) = extract_12hex_mac_from_instance(&parent_id) {
+            return Some(mac);
+        }
+        cur_node = parent_node;
+    }
+    None
+}
+
+/// Compact fallback controller identifier (`USB-05C4-2BE03103`) so raw 90-char `\\?\HID#...` paths never leak to UI.
+pub fn compact_controller_id_from_path(pid: u16, is_bt: bool, device_path: &str) -> String {
+    let bus = if is_bt { "BT" } else { "USB" };
+    let inst = hid_path_to_instance_id(device_path);
+    let tail = inst.rsplit('\\').next().unwrap_or("PAD");
+    let parts: Vec<&str> = tail.split('&').collect();
+    let token_src = if parts.len() >= 2 {
+        format!("{}{}", parts[0], parts[1])
+    } else {
+        tail.to_string()
+    };
+    let clean: String = token_src
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(10)
+        .collect();
+    if clean.is_empty() {
+        format!("{bus}-{pid:04X}")
+    } else {
+        format!("{bus}-{pid:04X}-{clean}")
+    }
+}
+
 /// Strict Gamepad HID usage filter (Stage 4.5 Task 1): accepts `0x0001:0x0005` and rejects audio `MI_01..03`.
 pub fn is_gamepad_hid_interface(
     usage_page: u16,
@@ -216,6 +382,10 @@ pub fn enumerate_sony_gamepads(
             info.interface_number(),
             &path_low,
         ) {
+            continue;
+        }
+        // FIX #58: Reject virtual ViGEmBus / root-enumerated DualShock 4 & gamepad endpoints.
+        if has_virtual_pnp_ancestor(&path_str) {
             continue;
         }
 
@@ -383,12 +553,12 @@ impl SonyGamepadDevice {
         bt_seen: usize,
     ) -> Self {
         let mut mac_address = format_mac_colon(&cand.serial_normalized)
+            .or_else(|| extract_bt_mac_from_hid_path(&cand.device_path))
             .unwrap_or_else(|| "Unavailable".to_string());
         let mut imu_calibration = ImuCalibration::default();
         let mut firmware_info = None;
 
-        // FIX #46: Read Feature Reports into 128-byte buffers so Windows HidD_GetFeature succeeds
-        // over both USB and Bluetooth (where a 4-byte 0xA3 CRC-32 is appended).
+        // FIX #46 & #58: Read 128-byte Feature Reports (DualSense 0x05/0x09/0x20; DS4 USB 0x12 MAC).
         if cand.model.is_dualsense_family() {
             if let Some(buf05) = read_feature_report_128(&dev, 0x05, 41, cand.is_bluetooth) {
                 if let Ok(cal) = ImuCalibration::from_feature_report_0x05(&buf05[..41]) {
@@ -405,6 +575,12 @@ impl SonyGamepadDevice {
                     DualSenseFirmwareInfo::from_feature_report_0x20(cand.pid, &buf20[..64])
                 {
                     firmware_info = Some(fw);
+                }
+            }
+        } else if !cand.is_bluetooth && mac_address == "Unavailable" {
+            if let Some(buf12) = read_feature_report_128(&dev, 0x12, 16, false) {
+                if let Ok(mac) = parse_ds4_usb_mac_0x12(&buf12[..16]) {
+                    mac_address = mac;
                 }
             }
         }
@@ -680,5 +856,66 @@ mod tests {
         assert!(verify_bt_feature_slice(&rep09_bt, 20, true));
         rep09_bt[3] ^= 0xFF;
         assert!(!verify_bt_feature_slice(&rep09_bt, 20, true));
+    }
+
+    #[test]
+    fn virtual_pnp_filter_ds4_0x12_and_bt_path_mac() {
+        assert_eq!(
+            classify_pnp_ancestor(r"ROOT\SYSTEM\0003"),
+            PnpBusKind::VirtualSoftware
+        );
+        assert_eq!(
+            classify_pnp_ancestor(r"SWD\DRIVERENUM\VIRTUALPAD"),
+            PnpBusKind::VirtualSoftware
+        );
+        assert_eq!(
+            classify_pnp_ancestor(r"USB\VID_054C&PID_05C4&REV_0100\1&2D12BED1&0&01"),
+            PnpBusKind::Intermediate
+        );
+        assert_eq!(
+            classify_pnp_ancestor(r"USB\ROOT_HUB30\4&1A2B3C&0&0"),
+            PnpBusKind::PhysicalHardware
+        );
+        assert_eq!(
+            classify_pnp_ancestor(r"BTH\MS_BTHBRB\7&123456&0&1"),
+            PnpBusKind::PhysicalHardware
+        );
+        assert_eq!(
+            classify_pnp_ancestor(r"ROOT\ACPI_HAL\0000"),
+            PnpBusKind::PhysicalHardware
+        );
+        assert_eq!(
+            classify_pnp_ancestor(r"HTREE\ROOT\0"),
+            PnpBusKind::Intermediate
+        );
+
+        let bt_path = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#8&1dd396b7&0&020011223301_c00000000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(
+            extract_bt_mac_from_hid_path(bt_path).as_deref(),
+            Some("02:00:11:22:33:01")
+        );
+
+        let mut rep12 = [0u8; 16];
+        rep12[0] = 0x12;
+        rep12[1..7].copy_from_slice(&[0x01, 0x33, 0x22, 0x11, 0x00, 0x02]);
+        assert_eq!(
+            parse_ds4_usb_mac_0x12(&rep12).unwrap(),
+            "02:00:11:22:33:01"
+        );
+
+        let raw_usb = r"\\?\HID#VID_054C&PID_05C4&REV_0100#2&BE03103&0&0000#{4D1E55B2-F16F-11CF-88CB-001111000030}";
+        let compact = compact_controller_id_from_path(0x05C4, false, raw_usb);
+        assert_eq!(compact, "USB-05C4-2BE03103");
+        assert!(!compact.contains(r"\\?\"));
+
+        if let Ok(api) = HidApi::new() {
+            let scan = enumerate_sony_gamepads(&api, None, &BTreeSet::new());
+            assert!(
+                scan.candidates
+                    .iter()
+                    .all(|c| !has_virtual_pnp_ancestor(&c.device_path)),
+                "Virtual ViGEmBus / ROOT controller leaked into Sony physical enumeration"
+            );
+        }
     }
 }

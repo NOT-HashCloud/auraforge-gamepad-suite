@@ -160,7 +160,7 @@ pub fn draw_center_drift_lens(ui: &mut Ui, pal: Palette, slot: &SlotSnapshot, de
 }
 
 pub fn draw_drift_oscilloscope(ui: &mut Ui, pal: Palette, slot: &SlotSnapshot) {
-    let size = Vec2::new(ui.available_width().clamp(240.0, 460.0), 118.0);
+    let size = Vec2::new(ui.available_width().max(180.0), 118.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -202,7 +202,7 @@ pub fn draw_drift_oscilloscope(ui: &mut Ui, pal: Palette, slot: &SlotSnapshot) {
 }
 
 pub fn draw_polling_jitter_scope(ui: &mut Ui, pal: Palette, slot: &SlotSnapshot) {
-    let size = Vec2::new(ui.available_width().clamp(240.0, 460.0), 96.0);
+    let size = Vec2::new(ui.available_width().max(180.0), 118.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -355,7 +355,7 @@ pub fn draw_trigger_force_profile(
     effect: TriggerEffect,
     intensity: TriggerIntensity,
 ) {
-    let size = Vec2::new(236.0, 92.0);
+    let size = Vec2::new(ui.available_width().max(180.0), 96.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
 

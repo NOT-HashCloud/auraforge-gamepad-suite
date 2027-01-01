@@ -418,12 +418,51 @@ pub fn card_frame(pal: Palette) -> Frame {
         .inner_margin(Margin::same(16))
 }
 
+/// FIX #59: Renders a card clamped strictly to `ui.available_width()` (`34px` margin + stroke inset)
+/// so cards fill their column/panel flush AND shrink immediately when un-maximized or narrowed.
+pub fn show_card<R>(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let max_outer_w = ui.available_width().max(114.0);
+    ui.scope(|ui| {
+        ui.set_max_width(max_outer_w);
+        card_frame(pal).show(ui, |ui| {
+            let inner_w = (max_outer_w - 34.0).max(80.0).min(ui.available_width());
+            ui.set_max_width(inner_w);
+            ui.set_min_width(inner_w);
+            add_contents(ui)
+        })
+    })
+    .inner
+}
+
 pub fn well_frame(pal: Palette) -> Frame {
     Frame::new()
         .fill(pal.well)
         .stroke(Stroke::new(1.0, pal.hairline))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(12))
+}
+
+/// FIX #59: Width-clamped recessed well (`26px` margin + stroke inset) so nested wells never push parent cards wider.
+pub fn show_well<R>(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let max_outer_w = ui.available_width().max(96.0);
+    ui.scope(|ui| {
+        ui.set_max_width(max_outer_w);
+        well_frame(pal).show(ui, |ui| {
+            let inner_w = (max_outer_w - 26.0).max(70.0).min(ui.available_width());
+            ui.set_max_width(inner_w);
+            ui.set_min_width(inner_w);
+            add_contents(ui)
+        })
+    })
+    .inner
 }
 
 #[cfg(test)]

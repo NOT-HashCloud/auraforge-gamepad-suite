@@ -1,26 +1,25 @@
-//! Window-Destroy System Tray Shell (`auraforge-app::tray_shell`):
+//! DirectX 12 Window-Destroy System Tray Shell (`auraforge-app::tray_shell`):
+//! - Renders egui via `egui-wgpu` (`wgpu` DX12 backend, Vulkan fallback) with synchronous
+//!   DXGI swapchain resizing so live border dragging stays crisp and tear-free (#61).
+//! - Requests `PowerPreference::LowPower` so hybrid laptops stay on the integrated GPU.
 //! - Attaches the supersampled AURAForge icon to the Win32 Window, Taskbar, Alt+Tab, and System Tray.
 //! - Syncs the native Windows 11 DWM titlebar color & dark mode seamlessly with the active surface theme.
-//! - Caps active UI rendering at 60 FPS (`WaitUntil(16ms)`) and drops `HWND` + OpenGL context
+//! - Caps active UI rendering at 60 FPS (`WaitUntil(16ms)`) and drops `HWND` + DX12 `Device`/`Surface`
 //!   completely (`0 MB VRAM`) when closed/hidden to tray while gaming.
 
 use std::ffi::c_void;
-use std::num::NonZeroU32;
-use std::time::{Duration, Instant};
-
-use auraforge_engine::EngineSupervisor;
-use egui_glow::Painter;
-use glutin::config::ConfigTemplateBuilder;
-use glutin::context::{ContextAttributesBuilder, PossiblyCurrentContext};
-use glutin::display::GetGlDisplay;
-use glutin::prelude::*;
-use glutin::surface::{Surface, WindowSurface};
-use glutin_winit::DisplayBuilder;
+use std::future::Future;
+use std::pin::pin;
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
 
+use auraforge_engine::supervisor::EngineCommand;
+use auraforge_engine::EngineSupervisor;
+use egui_wgpu::wgpu;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{
@@ -31,7 +30,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::gui::{render_workspace_ui, AppUiState};
+use crate::gui::{open_modal_profile_import_dialog, render_workspace_ui, AppUiState};
 use crate::icon::{build_tray_icon, build_winit_window_icon};
 use crate::theme::{apply_unslop_style, build_palette, install_fonts, Palette, UiThemeConfig};
 
@@ -71,6 +70,30 @@ const EVENT_MODIFY_STATE_ACCESS: u32 = 0x0002;
 
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct ThreadParkWaker(Thread);
+
+impl Wake for ThreadParkWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadParkWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => thread::park(),
+        }
+    }
 }
 
 // FIX #22: Single-instance mutex & wake event so a 2nd launch opens the running tray app
@@ -155,6 +178,16 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+fn extract_win32_hwnd(window: &Window) -> *mut c_void {
+    let Ok(handle) = window.window_handle() else {
+        return std::ptr::null_mut();
+    };
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win_h) => win_h.hwnd.get() as *mut c_void,
+        _ => std::ptr::null_mut(),
+    }
+}
+
 fn apply_win11_titlebar_style(window: &Window, theme_cfg: &UiThemeConfig) {
     let Ok(handle) = window.window_handle() else {
         return;
@@ -186,20 +219,35 @@ fn apply_win11_titlebar_style(window: &Window, theme_cfg: &UiThemeConfig) {
     }
 }
 
+fn srgb_u8_to_linear_f64(c: u8) -> f64 {
+    let s = (c as f64) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum TrayAction {
     OpenWindow,
     QuitApp,
 }
 
+// Field drop order: renderer -> surface -> queue -> device -> instance -> window (0 MB VRAM on tray hide).
 pub struct GuiWindowHost {
-    pub window: Window,
-    gl_context: PossiblyCurrentContext,
-    gl_surface: Surface<WindowSurface>,
+    renderer: egui_wgpu::Renderer,
+    surface: wgpu::Surface<'static>,
+    surface_config: wgpu::SurfaceConfiguration,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    _instance: wgpu::Instance,
+    pub window: Arc<Window>,
     pub egui_ctx: egui::Context,
     egui_winit: egui_winit::State,
-    painter: Painter,
     cached_pal: Palette,
+    surface_dirty: bool,
+    last_rendered_size: (u32, u32),
 }
 
 impl GuiWindowHost {
@@ -212,56 +260,92 @@ impl GuiWindowHost {
             attrs = attrs.with_window_icon(Some(ico));
         }
 
-        let template = ConfigTemplateBuilder::new().with_alpha_size(8);
-        let (window, gl_config) = DisplayBuilder::new()
-            .with_window_attributes(Some(attrs))
-            .build(event_loop, template, |configs| {
-                configs
-                    .reduce(|accum, cfg| {
-                        if cfg.num_samples() < accum.num_samples() {
-                            cfg
-                        } else {
-                            accum
-                        }
-                    })
-                    .unwrap()
-            })
-            .map_err(|e| format!("DisplayBuilder failed: {e}"))?;
-
-        let window = window.ok_or_else(|| "Failed to create winit window".to_string())?;
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| format!("create_window failed: {e}"))?,
+        );
         apply_win11_titlebar_style(&window, theme_cfg);
 
-        let raw_handle = window
-            .window_handle()
-            .map_err(|e| format!("window_handle error: {e}"))?
-            .as_raw();
+        // FIX #61: Prefer DirectX 12 on Windows 11 for synchronous DXGI swapchain resizing.
+        let mut instance_desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+            event_loop.owned_display_handle(),
+        ));
+        instance_desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(instance_desc);
 
-        let gl_display = gl_config.display();
-        let ctx_attrs = ContextAttributesBuilder::new().build(Some(raw_handle));
-        let not_current = unsafe {
-            gl_display
-                .create_context(&gl_config, &ctx_attrs)
-                .map_err(|e| format!("create_context failed: {e}"))?
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|e| format!("wgpu create_surface failed: {e}"))?;
+
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .or_else(|_| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::None,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+        })
+        .map_err(|e| format!("wgpu request_adapter failed: {e}"))?;
+
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("auraforge-dx12-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("wgpu request_device failed: {e}"))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let surface_format = egui_wgpu::preferred_framebuffer_format(&caps.formats)
+            .map_err(|e| format!("preferred_framebuffer_format failed: {e}"))?;
+        // Non-blocking DXGI Flip presentation prevents VSync stalls during live border drag,
+        // while our event loop keeps steady-state UI capped at 60 FPS (16 ms).
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            caps.alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Opaque)
         };
 
         let size = window.inner_size();
-        let surf_attrs = glutin::surface::SurfaceAttributesBuilder::<WindowSurface>::new().build(
-            raw_handle,
-            NonZeroU32::new(size.width.max(1)).unwrap(),
-            NonZeroU32::new(size.height.max(1)).unwrap(),
-        );
-        let gl_surface = unsafe {
-            gl_display
-                .create_window_surface(&gl_config, &surf_attrs)
-                .map_err(|e| format!("create_window_surface failed: {e}"))?
-        };
-        let gl_context = not_current
-            .make_current(&gl_surface)
-            .map_err(|e| format!("make_current failed: {e}"))?;
+        let init_w = size.width.max(1);
+        let init_h = size.height.max(1);
+        let mut surface_config = surface
+            .get_default_config(&adapter, init_w, init_h)
+            .ok_or_else(|| "Surface is not supported by selected GPU adapter".to_string())?;
+        surface_config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        surface_config.format = surface_format;
+        surface_config.present_mode = present_mode;
+        surface_config.desired_maximum_frame_latency = 1;
+        surface_config.alpha_mode = alpha_mode;
+        surface_config.view_formats = Vec::new();
+        surface.configure(&device, &surface_config);
 
-        let gl = std::sync::Arc::new(unsafe {
-            glow::Context::from_loader_function_cstr(|s| gl_display.get_proc_address(s))
-        });
+        let renderer = egui_wgpu::Renderer::new(
+            &device,
+            surface_format,
+            egui_wgpu::RendererOptions {
+                msaa_samples: 1,
+                depth_stencil_format: None,
+                dithering: false,
+                ..Default::default()
+            },
+        );
 
         let egui_ctx = egui::Context::default();
         install_fonts(&egui_ctx);
@@ -270,25 +354,26 @@ impl GuiWindowHost {
         let egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
             viewport_id,
-            &window,
+            window.as_ref(),
             Some(window.scale_factor() as f32),
             None,
             None,
         );
-
-        let painter = Painter::new(gl, "", None, false)
-            .map_err(|e| format!("egui_glow Painter::new failed: {e}"))?;
-        let _ = painter.max_texture_side();
         let cached_pal = apply_unslop_style(&egui_ctx, theme_cfg);
 
         Ok(Self {
+            renderer,
+            surface,
+            surface_config,
+            queue,
+            device,
+            _instance: instance,
             window,
-            gl_context,
-            gl_surface,
             egui_ctx,
             egui_winit,
-            painter,
             cached_pal,
+            surface_dirty: false,
+            last_rendered_size: (init_w, init_h),
         })
     }
 
@@ -296,12 +381,15 @@ impl GuiWindowHost {
         if width == 0 || height == 0 {
             return;
         }
-        let _ = self.gl_context.make_current(&self.gl_surface);
-        self.gl_surface.resize(
-            &self.gl_context,
-            NonZeroU32::new(width).unwrap(),
-            NonZeroU32::new(height).unwrap(),
-        );
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        let w = width.min(max_dim);
+        let h = height.min(max_dim);
+        if self.surface_config.width != w || self.surface_config.height != h || self.surface_dirty {
+            self.surface_config.width = w;
+            self.surface_config.height = h;
+            self.surface.configure(&self.device, &self.surface_config);
+            self.surface_dirty = false;
+        }
     }
 
     fn render_frame(
@@ -310,17 +398,44 @@ impl GuiWindowHost {
         ui_state: &mut AppUiState,
         theme_cfg: &mut UiThemeConfig,
     ) -> bool {
-        let _ = self.gl_context.make_current(&self.gl_surface);
-        let raw_input = self.egui_winit.take_egui_input(&self.window);
+        self.render_frame_at_size(supervisor, ui_state, theme_cfg, None)
+    }
+
+    fn render_frame_at_size(
+        &mut self,
+        supervisor: &EngineSupervisor,
+        ui_state: &mut AppUiState,
+        theme_cfg: &mut UiThemeConfig,
+        explicit_size: Option<(u32, u32)>,
+    ) -> bool {
+        let (phys_w, phys_h) = explicit_size.unwrap_or_else(|| {
+            let s = self.window.inner_size();
+            (s.width, s.height)
+        });
+        if phys_w == 0 || phys_h == 0 {
+            return false;
+        }
+        self.resize(phys_w, phys_h);
+
+        let dims = [self.surface_config.width, self.surface_config.height];
+        let mut raw_input = self.egui_winit.take_egui_input(self.window.as_ref());
+        let win_ppp = self.window.scale_factor() as f32;
+        raw_input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2((dims[0] as f32) / win_ppp, (dims[1] as f32) / win_ppp),
+        ));
+
         let snap = supervisor.snapshot();
         let mut close_to_tray_clicked = false;
         let mut theme_changed = false;
+        let mut pending_import_xml: Option<bool> = None;
 
         let pal = self.cached_pal;
         let mut full_output = self.egui_ctx.run_ui(raw_input, |root_ui| {
             let res = render_workspace_ui(root_ui, pal, &snap, supervisor, ui_state, theme_cfg);
             close_to_tray_clicked = res.close_to_tray_requested;
             theme_changed = res.theme_changed;
+            pending_import_xml = res.pending_profile_import_xml;
         });
 
         if theme_changed {
@@ -330,34 +445,125 @@ impl GuiWindowHost {
         }
 
         self.egui_winit
-            .handle_platform_output(&self.window, full_output.platform_output);
+            .handle_platform_output(self.window.as_ref(), full_output.platform_output);
+
+        for (id, image_deltas) in &full_output.textures_delta.set {
+            for image_delta in image_deltas {
+                self.renderer
+                    .update_texture(&self.device, &self.queue, *id, image_delta);
+            }
+        }
 
         let clipped = self
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
-        let size = self.window.inner_size();
-        let dims = [size.width.max(1), size.height.max(1)];
-        let ppp = self.window.scale_factor() as f32;
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: dims,
+            pixels_per_point: full_output.pixels_per_point,
+        };
 
-        let canvas = build_palette(theme_cfg).canvas;
-        let clear_rgba = [
-            (canvas.r() as f32) / 255.0,
-            (canvas.g() as f32) / 255.0,
-            (canvas.b() as f32) / 255.0,
-            1.0,
-        ];
-        self.painter.clear(dims, clear_rgba);
-        self.painter
-            .paint_and_update_textures(dims, ppp, &clipped, &mut full_output.textures_delta);
-        let _ = self.gl_surface.swap_buffers(&self.gl_context);
+        let frame_opt = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => Some(tex),
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                self.surface_dirty = true;
+                Some(tex)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.surface_config);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
+                    _ => None,
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => None,
+        };
+
+        if let Some(frame) = frame_opt {
+            let canvas = self.cached_pal.canvas;
+            let clear_color = if self.surface_config.format.is_srgb() {
+                wgpu::Color {
+                    r: srgb_u8_to_linear_f64(canvas.r()),
+                    g: srgb_u8_to_linear_f64(canvas.g()),
+                    b: srgb_u8_to_linear_f64(canvas.b()),
+                    a: 1.0,
+                }
+            } else {
+                wgpu::Color {
+                    r: (canvas.r() as f64) / 255.0,
+                    g: (canvas.g() as f64) / 255.0,
+                    b: (canvas.b() as f64) / 255.0,
+                    a: 1.0,
+                }
+            };
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("auraforge-egui-encoder"),
+                });
+            let user_cmds = self.renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &clipped,
+                &screen_descriptor,
+            );
+
+            let view = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            {
+                let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("auraforge-egui-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear_color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                let mut rpass = rpass.forget_lifetime();
+                self.renderer
+                    .render(&mut rpass, &clipped, &screen_descriptor);
+            }
+
+            self.queue
+                .submit(user_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+            self.window.pre_present_notify();
+            self.queue.present(frame);
+            self.last_rendered_size = (dims[0], dims[1]);
+        }
+
+        for id in &full_output.textures_delta.free {
+            self.renderer.free_texture(id);
+        }
+        full_output.textures_delta.clear();
+
+        if self.surface_dirty {
+            self.surface.configure(&self.device, &self.surface_config);
+            self.surface_dirty = false;
+        }
+
+        if let Some(xml_mode) = pending_import_xml {
+            let hwnd = extract_win32_hwnd(&self.window);
+            if let Some(chosen) = open_modal_profile_import_dialog(hwnd, xml_mode) {
+                supervisor.send_command(EngineCommand::ImportProfileFromPath(chosen));
+            }
+            self.window.focus_window();
+            self.window.request_redraw();
+        }
+
         close_to_tray_clicked
-    }
-}
-
-impl Drop for GuiWindowHost {
-    fn drop(&mut self) {
-        let _ = self.gl_context.make_current(&self.gl_surface);
-        self.painter.destroy();
     }
 }
 
@@ -424,24 +630,36 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
             return;
         }
 
-        let resp = host.egui_winit.on_window_event(&host.window, &event);
-        if resp.repaint {
+        let is_resize = matches!(event, WindowEvent::Resized(_));
+        let resp = host.egui_winit.on_window_event(host.window.as_ref(), &event);
+        if resp.repaint && !is_resize {
             host.window.request_redraw();
         }
 
         match event {
             WindowEvent::Resized(sz) => {
-                host.resize(sz.width, sz.height);
-                host.window.request_redraw();
+                if sz.width > 0 && sz.height > 0 && host.window.is_minimized() != Some(true) {
+                    host.resize(sz.width, sz.height);
+                    if (sz.width, sz.height) != host.last_rendered_size {
+                        self.last_frame = Instant::now();
+                        // FIX #61: Synchronous DX12 swapchain resize + immediate frame present.
+                        let _ = host.render_frame_at_size(
+                            &self.supervisor,
+                            &mut self.ui_state,
+                            &mut self.theme_cfg,
+                            Some((sz.width, sz.height)),
+                        );
+                    }
+                }
             }
             WindowEvent::CloseRequested => {
-                // Drop HWND & OpenGL context completely -> 0 MB VRAM while gaming in tray
+                // Drop HWND & DX12 Device/Surface completely -> 0 MB VRAM while gaming in tray
                 self.supervisor.set_ui_visible(false);
                 self.gui = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
             WindowEvent::RedrawRequested => {
-                // FIX #33 & #54: Pause OpenGL redraws and 60 Hz UI snapshot clones while minimized.
+                // FIX #33 & #54: Pause GPU redraws and 60 Hz UI snapshot clones while minimized.
                 if host.window.is_minimized() == Some(true) {
                     self.supervisor.set_ui_visible(false);
                     event_loop.set_control_flow(ControlFlow::Wait);

@@ -213,7 +213,41 @@ pub fn labeled_switch(ui: &mut Ui, pal: Palette, label: &str, on: &mut bool) -> 
         if toggle_switch(ui, pal, on).changed() {
             changed = true;
         }
-        ui.label(RichText::new(label).color(pal.text_primary));
+        ui.add(egui::Label::new(RichText::new(label).color(pal.text_primary)).wrap());
+    });
+    changed
+}
+
+/// FIX #59: Full-column labeled slider with caption stacked above the rail + numeric box so
+/// long parameter names never overflow half-width cards at 100%-130% UI scale.
+pub fn labeled_slider<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    pal: Palette,
+    label: &str,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+) -> bool {
+    let max_w = ui.available_width().max(96.0);
+    let btn_sz = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Button)
+        .map(|f| f.size)
+        .unwrap_or(13.0);
+    let scale = (btn_sz / 13.0).clamp(0.85, 1.45);
+    let mut changed = false;
+
+    ui.scope(|ui| {
+        ui.set_max_width(max_w);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.add(
+            egui::Label::new(RichText::new(label).size(12.0).color(pal.text_secondary)).wrap(),
+        );
+        let drag_reserve = 94.0 * scale;
+        ui.spacing_mut().slider_width = (max_w - drag_reserve).max(36.0);
+        if ui.add(egui::Slider::new(value, range)).changed() {
+            changed = true;
+        }
     });
     changed
 }
@@ -258,7 +292,7 @@ pub fn status_pill(ui: &mut Ui, pal: Palette, label: &str, dot_color: Color32) {
         });
 }
 
-/// Clean KPI stat tile for dashboard telemetry.
+/// Clean full-column KPI stat tile clamped to its 1/4 column width (`30px` margin + stroke inset).
 pub fn metric_tile(
     ui: &mut Ui,
     pal: Palette,
@@ -267,20 +301,35 @@ pub fn metric_tile(
     sub: &str,
     value_col: Color32,
 ) {
-    egui::Frame::new()
-        .fill(pal.panel)
-        .stroke(Stroke::new(1.0, pal.hairline))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(14, 11))
-        .show(ui, |ui| {
-            ui.set_min_width(155.0);
-            ui.label(RichText::new(eyebrow).size(11.0).color(pal.text_secondary));
-            ui.add_space(2.0);
-            ui.label(RichText::new(value).strong().size(16.0).color(value_col));
-            if !sub.is_empty() {
-                ui.label(RichText::new(sub).size(11.5).color(pal.text_secondary));
-            }
-        });
+    let max_outer_w = ui.available_width().max(80.0);
+    ui.scope(|ui| {
+        ui.set_max_width(max_outer_w);
+        egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(Stroke::new(1.0, pal.hairline))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(14, 11))
+            .show(ui, |ui| {
+                let inner_w = (max_outer_w - 30.0).max(50.0).min(ui.available_width());
+                ui.set_max_width(inner_w);
+                ui.set_min_width(inner_w);
+                ui.add(
+                    egui::Label::new(RichText::new(eyebrow).size(11.0).color(pal.text_secondary))
+                        .wrap(),
+                );
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(RichText::new(value).strong().size(16.0).color(value_col))
+                        .wrap(),
+                );
+                if !sub.is_empty() {
+                    ui.add(
+                        egui::Label::new(RichText::new(sub).size(11.5).color(pal.text_secondary))
+                            .wrap(),
+                    );
+                }
+            });
+    });
 }
 
 /// FIX #57: Section header always stacks title above a word-wrapped subtitle vertically,
@@ -408,7 +457,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{build_palette, card_frame, well_frame, UiThemeConfig};
+    use crate::theme::{build_palette, card_frame, show_card, well_frame, UiThemeConfig};
 
     #[test]
     fn section_header_with_actions_never_overlaps_text_and_buttons() {
@@ -472,6 +521,68 @@ mod tests {
                 below_rect.min.y >= text_rect.max.y - 0.5
                     && below_rect.min.y >= fix_btn_rect.max.y - 0.5,
                 "Status box below {below_rect:?} overlapped header {text_rect:?} or button {fix_btn_rect:?} at width {panel_w}"
+            );
+        }
+    }
+
+    #[test]
+    fn show_card_fills_columns_and_panel_width_flush() {
+        let ctx = egui::Context::default();
+        let pal = build_palette(&UiThemeConfig::default());
+
+        for win_w in [1060.0_f32, 1920.0_f32] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(win_w, 800.0)));
+            let mut col0_rect = Rect::NOTHING;
+            let mut col1_rect = Rect::NOTHING;
+            let mut full_rect = Rect::NOTHING;
+
+            let mut out = ctx.run_ui(raw, |root_ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
+                    ui.columns(2, |cols| {
+                        col0_rect = show_card(&mut cols[0], pal, |ui| {
+                            ui.label("Short left card");
+                        })
+                        .response
+                        .rect;
+                        col1_rect = show_card(&mut cols[1], pal, |ui| {
+                            ui.label("Short right card");
+                        })
+                        .response
+                        .rect;
+                    });
+                    ui.add_space(12.0);
+                    full_rect = show_card(ui, pal, |ui| {
+                        ui.label("Short full-width card");
+                    })
+                    .response
+                    .rect;
+                });
+            });
+            out.textures_delta.clear();
+
+            assert!(
+                (col0_rect.width() - col1_rect.width()).abs() < 2.0,
+                "Two-column cards had unequal widths ({} vs {}) at {win_w}",
+                col0_rect.width(),
+                col1_rect.width()
+            );
+            assert!(
+                (col0_rect.min.x - full_rect.min.x).abs() < 2.0,
+                "Left edges did not align ({} vs {}) at {win_w}",
+                col0_rect.min.x,
+                full_rect.min.x
+            );
+            assert!(
+                (col1_rect.max.x - full_rect.max.x).abs() < 2.0,
+                "Right edges did not align ({} vs {}) at {win_w}",
+                col1_rect.max.x,
+                full_rect.max.x
+            );
+            assert!(
+                full_rect.width() > win_w * 0.90,
+                "Full-width card shrank to {} inside {win_w} window",
+                full_rect.width()
             );
         }
     }

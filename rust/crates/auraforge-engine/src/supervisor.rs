@@ -22,7 +22,8 @@ use auraforge_audio::{
     AudioHapticsEngine, MicLevelReading, UsbAudioDoctorReport,
 };
 use auraforge_drivers::hid_worker::{
-    enumerate_sony_gamepads, has_active_usb_candidate, GamepadReadOutcome, SonyGamepadDevice,
+    compact_controller_id_from_path, enumerate_sony_gamepads, has_active_usb_candidate,
+    has_virtual_pnp_ancestor, GamepadReadOutcome, SonyGamepadDevice,
 };
 use auraforge_drivers::hidhide_ioctl::HidHideController;
 use auraforge_drivers::send_input::{MouseButton, Win32SendInput};
@@ -49,8 +50,9 @@ use crate::dsx_udp::{
 use crate::game_watcher::ForegroundGameWatcher;
 use crate::mapper::{EngineChordEvent, MappedFrameOutput, ProfileMapper, UnifiedPadInput};
 use crate::profiles::{
-    get_appdata_auraforge_dir, load_or_migrate_profiles, save_v3_profiles, ControllerProfile,
-    LightbarMode, PhysicalButton,
+    get_appdata_auraforge_dir, import_ds4windows_xml, import_dsx_json,
+    import_python_v2_profiles_json, load_or_migrate_profiles, save_v3_profiles,
+    ControllerProfile, LightbarMode, PhysicalButton, TransportPreference,
 };
 use crate::qc_reports::{
     append_qc_history, atomic_write_str_with_backup, export_qc_bundle,
@@ -262,8 +264,15 @@ pub enum EngineCommand {
     SelectProfile { slot: usize, profile_idx: usize },
     UpdateProfile { profile_idx: usize, profile: ControllerProfile },
     CreateProfile { name: String },
+    ImportProfileFromPath(PathBuf),
     DeleteProfile { profile_idx: usize },
     RenameKnownController { id_key: String, nickname: String },
+    ForgetKnownController { id_key: String },
+    SetControllerPreferredProfiles {
+        id_key: String,
+        usb_profile: Option<String>,
+        bt_profile: Option<String>,
+    },
     SetAdaptiveTriggers {
         slot: usize,
         l2: Option<TriggerEffect>,
@@ -321,6 +330,7 @@ enum SlotIoCommand {
     WriteDs4(Ds4OutputState),
     RunCalibrationOps(Vec<FeatureReportOp>),
     ResetOutputs,
+    PowerOffOutputs,
     Shutdown,
 }
 
@@ -385,6 +395,27 @@ impl SlotIoHandle {
                                 let _ = dev.write_dualsense_output(&reset_state);
                             } else {
                                 let _ = dev.write_ds4_output(&Ds4OutputState::default());
+                            }
+                        }
+                        SlotIoCommand::PowerOffOutputs => {
+                            if dev.candidate.model.is_dualsense_family() {
+                                let dark_state = DualSenseOutputState {
+                                    l2_bytes: TRIGGER_OFF_BYTES,
+                                    r2_bytes: TRIGGER_OFF_BYTES,
+                                    rgb: [0, 0, 0],
+                                    player_leds_count: 0,
+                                    player_led_brightness: LedBrightness::Low,
+                                    mic_led: MicLedMode::Off,
+                                    compat_vibration2: true,
+                                    ..DualSenseOutputState::default()
+                                };
+                                let _ = dev.write_dualsense_output(&dark_state);
+                            } else {
+                                let dark_ds4 = Ds4OutputState {
+                                    rgb: [0, 0, 0],
+                                    ..Ds4OutputState::default()
+                                };
+                                let _ = dev.write_ds4_output(&dark_ds4);
                             }
                         }
                         SlotIoCommand::Shutdown => {
@@ -643,6 +674,7 @@ struct ActiveSlot {
     last_sent_common47: Option<[u8; 47]>,
     last_output_push: Instant,
     effect_clock: Instant,
+    last_activity_at: Instant,
     pre_game_profile_idx: Option<usize>,
     calibrating_until_sec: Option<f64>,
     calibrated_once: bool,
@@ -718,6 +750,7 @@ impl ActiveSlot {
             last_sent_common47: None,
             last_output_push: now,
             effect_clock: now,
+            last_activity_at: now,
             pre_game_profile_idx: None,
             calibrating_until_sec: None,
             calibrated_once: false,
@@ -778,6 +811,7 @@ impl ActiveSlot {
         self.held_game_rumble = (0, 0);
         self.pulse_rumble = (0, 0);
         self.pulse_until = None;
+        self.last_activity_at = Instant::now();
     }
 
     fn recommended_deadzone_pct(&self) -> u8 {
@@ -910,7 +944,17 @@ impl ActiveSlot {
             active_prof.gyro.mode = crate::profiles::GyroMode::Off;
         }
 
-        let mapped = self.mapper.process_frame(input, &active_prof);
+        // FIX #34: Apply live DSX UDP TriggerThreshold (0..255 short-stop actuation cap) before mapping.
+        let mut adj_input = *input;
+        if let Some(ov) = dsx_override {
+            adj_input.l2 = apply_dsx_trigger_threshold(adj_input.l2, ov.l2_threshold_u8);
+            adj_input.r2 = apply_dsx_trigger_threshold(adj_input.r2, ov.r2_threshold_u8);
+        }
+
+        let mapped = self.mapper.process_frame(&adj_input, &active_prof);
+        if mapped.any_user_activity {
+            self.last_activity_at = Instant::now();
+        }
 
         for ev in &mapped.chord_events {
             match ev {
@@ -946,26 +990,42 @@ impl ActiveSlot {
             }
         }
 
-        if let Some(vpad) = &self.virtual_pad {
-            let _ = match vpad.kind {
-                VigemTargetKind::Xbox360Wired => vpad.submit_x360(&mapped.x360_report),
-                VigemTargetKind::DualShock4Wired => vpad.submit_ds4_ex(&mapped.ds4_ex_report),
+        // FIX #34: Enforce profile USB / Bluetooth TransportPreference on virtual pad & key injection.
+        let transport_allowed =
+            transport_matches_preference(self.is_bluetooth, active_prof.transport_preference);
+        if !transport_allowed {
+            send_input.release_all();
+            self.status_message = match active_prof.transport_preference {
+                TransportPreference::UsbOnly => {
+                    "Paused: active profile requires Wired USB".to_string()
+                }
+                TransportPreference::BluetoothOnly => {
+                    "Paused: active profile requires Bluetooth".to_string()
+                }
+                TransportPreference::Any => self.status_message.clone(),
             };
-        }
+        } else {
+            if let Some(vpad) = &self.virtual_pad {
+                let _ = match vpad.kind {
+                    VigemTargetKind::Xbox360Wired => vpad.submit_x360(&mapped.x360_report),
+                    VigemTargetKind::DualShock4Wired => vpad.submit_ds4_ex(&mapped.ds4_ex_report),
+                };
+            }
 
-        if self.virtual_pad.is_some() {
-            if mapped.mouse_dx != 0.0 || mapped.mouse_dy != 0.0 {
-                send_input.move_relative_float(mapped.mouse_dx, mapped.mouse_dy);
-            }
-            if mapped.mouse_scroll_delta != 0 {
-                send_input.scroll_vertical(mapped.mouse_scroll_delta);
-            }
-            send_input.set_mouse_button(MouseButton::Left, mapped.mouse_left_down);
-            send_input.set_mouse_button(MouseButton::Right, mapped.mouse_right_down);
-            send_input.set_mouse_button(MouseButton::Middle, mapped.mouse_middle_down);
-            send_input.sync_active_keys(&mapped.desired_held_keys);
-            for tap in &mapped.tapped_keys {
-                send_input.tap_key(*tap);
+            if self.virtual_pad.is_some() {
+                if mapped.mouse_dx != 0.0 || mapped.mouse_dy != 0.0 {
+                    send_input.move_relative_float(mapped.mouse_dx, mapped.mouse_dy);
+                }
+                if mapped.mouse_scroll_delta != 0 {
+                    send_input.scroll_vertical(mapped.mouse_scroll_delta);
+                }
+                send_input.set_mouse_button(MouseButton::Left, mapped.mouse_left_down);
+                send_input.set_mouse_button(MouseButton::Right, mapped.mouse_right_down);
+                send_input.set_mouse_button(MouseButton::Middle, mapped.mouse_middle_down);
+                send_input.sync_active_keys(&mapped.desired_held_keys);
+                for tap in &mapped.tapped_keys {
+                    send_input.tap_key(*tap);
+                }
             }
         }
 
@@ -1482,6 +1542,10 @@ impl EngineSupervisor {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    pub fn command_sender(&self) -> mpsc::Sender<EngineCommand> {
+        self.cmd_tx.clone()
+    }
+
     pub fn notify_device_change(&self) {
         self.rescan_requested.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(EngineCommand::ForceReprobeTransports);
@@ -1624,6 +1688,7 @@ fn run_supervisor_worker(
     let mut active_slot_idx: usize = 0;
     let mut standby_profile_idx: usize = 0;
     let mut reconnect_memory: BTreeMap<String, ReconnectSlotState> = BTreeMap::new();
+    let mut idle_parked_bt_ids: BTreeSet<String> = BTreeSet::new();
     let mut standby_pre_game_profile_idx: Option<usize> = None;
     let mut active_game_pid: u32 = 0;
     let mut watched_live_game_pid: Option<u32> = None;
@@ -1692,6 +1757,7 @@ fn run_supervisor_worker(
                     active_slot_idx = idx;
                 }
                 EngineCommand::ForceReprobeTransports => {
+                    idle_parked_bt_ids.clear();
                     rescan_requested.store(true, Ordering::SeqCst);
                 }
                 EngineCommand::StartHandsOffCalibration { slot } => {
@@ -1818,9 +1884,29 @@ fn run_supervisor_worker(
                     profile_idx,
                     profile,
                 } => {
+                    let mut old_new_names: Option<(String, String)> = None;
                     if let Some(dst) = profiles.get_mut(profile_idx) {
+                        if dst.name != profile.name {
+                            old_new_names = Some((dst.name.clone(), profile.name.clone()));
+                        }
                         *dst = profile;
                         enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
+                    }
+                    if let Some((old_n, new_n)) = old_new_names {
+                        let mut k_dirty = false;
+                        for rec in known_map.values_mut() {
+                            if rec.preferred_usb_profile.as_deref() == Some(old_n.as_str()) {
+                                rec.preferred_usb_profile = Some(new_n.clone());
+                                k_dirty = true;
+                            }
+                            if rec.preferred_bt_profile.as_deref() == Some(old_n.as_str()) {
+                                rec.preferred_bt_profile = Some(new_n.clone());
+                                k_dirty = true;
+                            }
+                        }
+                        if k_dirty {
+                            enqueue_known_save(&disk_saver, &appdata_dir, &known_map);
+                        }
                     }
                 }
                 EngineCommand::CreateProfile { name } => {
@@ -1833,6 +1919,50 @@ fn run_supervisor_worker(
                     standby_profile_idx = profiles.len() - 1;
                     enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
                     last_system_notice = format!("Created profile '{created_name}'");
+                }
+                EngineCommand::ImportProfileFromPath(path) => {
+                    // FIX #39: Import DS4Windows .xml, DSX .json, legacy v2 .json, or native v3 .json.
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Imported Profile".to_string());
+                    let ext = path
+                        .extension()
+                        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    match fs::read_to_string(&path) {
+                        Ok(raw) => match import_profiles_from_file_content(&stem, &ext, &raw) {
+                            Ok(imported) if !imported.is_empty() => {
+                                let count = imported.len();
+                                let last_name = imported.last().unwrap().name.clone();
+                                profiles.extend(imported);
+                                let new_idx = profiles.len() - 1;
+                                standby_profile_idx = new_idx;
+                                if let Some(s) =
+                                    slots.iter_mut().find(|s| s.slot_index == active_slot_idx)
+                                {
+                                    s.profile_idx = new_idx;
+                                }
+                                enqueue_profiles_save(&disk_saver, &appdata_dir, &profiles);
+                                last_system_notice = if count == 1 {
+                                    format!("Imported profile '{last_name}'")
+                                } else {
+                                    format!("Imported {count} profiles (active: '{last_name}')")
+                                };
+                            }
+                            Ok(_) => {
+                                last_system_notice =
+                                    "Profile import returned 0 profiles".to_string();
+                            }
+                            Err(e) => {
+                                last_system_notice = format!("Profile import failed: {e}");
+                            }
+                        },
+                        Err(e) => {
+                            last_system_notice =
+                                format!("Could not read {}: {e}", path.display());
+                        }
+                    }
                 }
                 EngineCommand::DeleteProfile { profile_idx } => {
                     if profiles.len() > 1 && profile_idx < profiles.len() {
@@ -1866,6 +1996,44 @@ fn run_supervisor_worker(
                         if s.id_key == id_key && !nickname.trim().is_empty() {
                             s.display_name = nickname.trim().to_string();
                         }
+                    }
+                }
+                EngineCommand::ForgetKnownController { id_key } => {
+                    if known_map.remove(&id_key).is_some() {
+                        reconnect_memory.remove(&id_key);
+                        enqueue_known_save(&disk_saver, &appdata_dir, &known_map);
+                        last_system_notice = format!("Removed remembered controller '{id_key}'");
+                    }
+                }
+                EngineCommand::SetControllerPreferredProfiles {
+                    id_key,
+                    usb_profile,
+                    bt_profile,
+                } => {
+                    // FIX #34: Remember distinct default profiles per controller for USB vs Bluetooth.
+                    let clean_opt = |opt: Option<String>| -> Option<String> {
+                        opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                    };
+                    if let Some(rec) = known_map.get_mut(&id_key) {
+                        rec.preferred_usb_profile = clean_opt(usb_profile);
+                        rec.preferred_bt_profile = clean_opt(bt_profile);
+                        enqueue_known_save(&disk_saver, &appdata_dir, &known_map);
+                        if let Some(s) = slots.iter_mut().find(|s| s.id_key == id_key) {
+                            if s.pre_game_profile_idx.is_none() {
+                                if let Some(p_idx) = resolve_preferred_profile_idx(
+                                    &known_map,
+                                    &id_key,
+                                    s.is_bluetooth,
+                                    &profiles,
+                                ) {
+                                    s.profile_idx = p_idx;
+                                    s.status_message =
+                                        format!("Applied default '{}'", profiles[p_idx].name);
+                                }
+                            }
+                        }
+                        last_system_notice =
+                            format!("Saved USB/Bluetooth default profiles for {id_key}");
                     }
                 }
                 EngineCommand::SetAdaptiveTriggers {
@@ -2216,6 +2384,7 @@ fn run_supervisor_worker(
                     &mut vigem_bus,
                     &mut hidhide,
                     &reconnect_memory,
+                    &mut idle_parked_bt_ids,
                 );
             }
         }
@@ -2310,7 +2479,14 @@ fn run_supervisor_worker(
                         _ => {}
                     }
 
+                    if let Some(rec) = known_map.get_mut(&slot.id_key) {
+                        if rec.last_battery_pct != slot.battery_pct {
+                            rec.last_battery_pct = slot.battery_pct;
+                        }
+                    }
+
                     if slot.profile_idx != prev_prof_idx {
+                        slot.last_activity_at = Instant::now();
                         sync_single_slot_virtual_pad(
                             slot,
                             &profiles,
@@ -2320,6 +2496,62 @@ fn run_supervisor_worker(
                         );
                     }
                 }
+            }
+        }
+
+        // FIX #34: Wireless Bluetooth Idle Auto-Disconnect when idle_disconnect_min > 0.
+        let now_idle_chk = Instant::now();
+        let mut idle_timed_out: Vec<(usize, u32)> = Vec::new();
+        for s in &slots {
+            let idle_min = profiles
+                .get(s.profile_idx)
+                .map(|p| p.idle_disconnect_min)
+                .unwrap_or(0);
+            if has_exceeded_idle_timeout(
+                s.is_bluetooth,
+                idle_min,
+                now_idle_chk.saturating_duration_since(s.last_activity_at),
+            ) {
+                idle_timed_out.push((s.slot_index, idle_min));
+            }
+        }
+        for (timed_slot_idx, idle_min) in idle_timed_out {
+            if let Some(pos) = slots.iter().position(|s| s.slot_index == timed_slot_idx) {
+                let mut removed = slots.remove(pos);
+                let was_running = removed.virtual_pad.is_some();
+                reconnect_memory.insert(
+                    removed.id_key.clone(),
+                    ReconnectSlotState {
+                        profile_idx: removed.profile_idx,
+                        virtual_pad_active: was_running,
+                    },
+                );
+                if let Some(mut io) = removed.io.take() {
+                    io.send(SlotIoCommand::PowerOffOutputs);
+                    io.shutdown(false);
+                }
+                if let Some(mut vp) = removed.virtual_pad.take() {
+                    vp.unplug();
+                }
+                if !removed.device_path.is_empty() {
+                    let _ = hidhide.uncloak_hid_path(&removed.device_path);
+                }
+                if let Some(si) = slot_send_inputs.get_mut(removed.slot_index) {
+                    si.release_all();
+                }
+                let radio_off = try_bluetooth_radio_disconnect(&removed.mac_address);
+                idle_parked_bt_ids.insert(removed.id_key.clone());
+                last_system_notice = if radio_off {
+                    format!(
+                        "Idle timeout ({idle_min}m): powered off '{}' over Bluetooth",
+                        removed.display_name
+                    )
+                } else {
+                    format!(
+                        "Idle timeout ({idle_min}m): parked '{}' (click Scan for Controllers to resume)",
+                        removed.display_name
+                    )
+                };
             }
         }
 
@@ -2457,6 +2689,213 @@ extern "system" {
     ) -> *mut std::ffi::c_void;
     fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
     fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(
+        h_module: *mut std::ffi::c_void,
+        lp_proc_name: *const u8,
+    ) -> *const std::ffi::c_void;
+    fn DeviceIoControl(
+        h_device: *mut std::ffi::c_void,
+        dw_io_control_code: u32,
+        lp_in_buffer: *const std::ffi::c_void,
+        n_in_buffer_size: u32,
+        lp_out_buffer: *mut std::ffi::c_void,
+        n_out_buffer_size: u32,
+        lp_bytes_returned: *mut u32,
+        lp_overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+pub fn apply_dsx_trigger_threshold(raw_norm: f64, threshold_u8: Option<u8>) -> f64 {
+    match threshold_u8 {
+        Some(t) if t > 0 => {
+            let cap = ((t as f64) / 255.0).clamp(0.05, 1.0);
+            (raw_norm.clamp(0.0, 1.0) / cap).clamp(0.0, 1.0)
+        }
+        _ => raw_norm,
+    }
+}
+
+pub fn transport_matches_preference(is_bluetooth: bool, pref: TransportPreference) -> bool {
+    match pref {
+        TransportPreference::Any => true,
+        TransportPreference::UsbOnly => !is_bluetooth,
+        TransportPreference::BluetoothOnly => is_bluetooth,
+    }
+}
+
+pub fn has_exceeded_idle_timeout(
+    is_bluetooth: bool,
+    idle_disconnect_min: u32,
+    idle_elapsed: Duration,
+) -> bool {
+    is_bluetooth
+        && idle_disconnect_min > 0
+        && idle_elapsed >= Duration::from_secs((idle_disconnect_min as u64) * 60)
+}
+
+pub fn parse_mac_to_bth_addr_u64(mac: &str) -> Option<u64> {
+    let hex: String = mac
+        .chars()
+        .filter(|c| *c != ':' && *c != '-')
+        .collect();
+    if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u64::from_str_radix(&hex, 16).ok()?;
+    (val != 0).then_some(val)
+}
+
+fn try_bluetooth_radio_disconnect(mac: &str) -> bool {
+    #[repr(C)]
+    struct BluetoothFindRadioParams {
+        dw_size: u32,
+    }
+    type FindFirstRadioFn = unsafe extern "system" fn(
+        params: *const BluetoothFindRadioParams,
+        out_radio: *mut *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    type FindNextRadioFn = unsafe extern "system" fn(
+        h_find: *mut std::ffi::c_void,
+        out_radio: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    type FindRadioCloseFn = unsafe extern "system" fn(h_find: *mut std::ffi::c_void) -> i32;
+
+    const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x0041_000C;
+
+    let Some(mut bth_addr) = parse_mac_to_bth_addr_u64(mac) else {
+        return false;
+    };
+    let dll_w: Vec<u16> = "BluetoothApis.dll"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let h_mod = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+    if h_mod.is_null() {
+        return false;
+    }
+    let p_first = unsafe { GetProcAddress(h_mod, b"BluetoothFindFirstRadio\0".as_ptr()) };
+    let p_next = unsafe { GetProcAddress(h_mod, b"BluetoothFindNextRadio\0".as_ptr()) };
+    let p_close = unsafe { GetProcAddress(h_mod, b"BluetoothFindRadioClose\0".as_ptr()) };
+    if p_first.is_null() || p_next.is_null() || p_close.is_null() {
+        return false;
+    }
+    let find_first: FindFirstRadioFn = unsafe { std::mem::transmute(p_first) };
+    let find_next: FindNextRadioFn = unsafe { std::mem::transmute(p_next) };
+    let find_close: FindRadioCloseFn = unsafe { std::mem::transmute(p_close) };
+
+    let params = BluetoothFindRadioParams { dw_size: 4 };
+    let mut h_radio: *mut std::ffi::c_void = std::ptr::null_mut();
+    let h_find = unsafe { find_first(&params, &mut h_radio) };
+    if h_find.is_null() {
+        return false;
+    }
+
+    let mut disconnected = false;
+    loop {
+        if !h_radio.is_null() {
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    h_radio,
+                    IOCTL_BTH_DISCONNECT_DEVICE,
+                    (&mut bth_addr as *mut u64) as *const std::ffi::c_void,
+                    8,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(h_radio);
+            }
+            if ok != 0 {
+                disconnected = true;
+                break;
+            }
+        }
+        h_radio = std::ptr::null_mut();
+        if unsafe { find_next(h_find, &mut h_radio) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        let _ = find_close(h_find);
+    }
+    disconnected
+}
+
+fn resolve_preferred_profile_idx(
+    known_map: &BTreeMap<String, KnownControllerRecord>,
+    id_key: &str,
+    is_bt: bool,
+    profiles: &[ControllerProfile],
+) -> Option<usize> {
+    let rec = known_map.get(id_key)?;
+    let target_name = if is_bt {
+        rec.preferred_bt_profile.as_deref()?
+    } else {
+        rec.preferred_usb_profile.as_deref()?
+    };
+    let clean = target_name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    profiles.iter().position(|p| {
+        p.name.eq_ignore_ascii_case(clean)
+            && transport_matches_preference(is_bt, p.transport_preference)
+    })
+}
+
+pub fn import_profiles_from_file_content(
+    fallback_name: &str,
+    ext_lower: &str,
+    content: &str,
+) -> Result<Vec<ControllerProfile>, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("File is empty".to_string());
+    }
+    if ext_lower == "xml" || trimmed.starts_with('<') {
+        return import_ds4windows_xml(fallback_name, trimmed).map(|p| vec![p]);
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON: {e}"))?;
+    if let Some(obj) = val.as_object() {
+        let looks_like_dsx = obj.contains_key("ProfileName")
+            || obj.contains_key("LeftTriggerMode")
+            || obj.contains_key("RightTriggerMode")
+            || obj.contains_key("ControllerEmulation")
+            || obj.contains_key("VirtualController")
+            || obj.contains_key("LedRed");
+        if looks_like_dsx {
+            return import_dsx_json(fallback_name, trimmed).map(|p| vec![p]);
+        }
+        let looks_like_v3 = obj.contains_key("output_target")
+            || obj.contains_key("left_stick")
+            || obj.contains_key("right_stick")
+            || obj.contains_key("l2_effect")
+            || obj.contains_key("bindings");
+        if looks_like_v3 {
+            let prof: ControllerProfile = serde_json::from_value(val)
+                .map_err(|e| format!("Invalid AURAForge v3 profile JSON: {e}"))?;
+            return Ok(vec![prof]);
+        }
+        return import_dsx_json(fallback_name, trimmed).map(|p| vec![p]);
+    }
+    if let Some(arr) = val.as_array() {
+        let looks_like_v2 = arr.first().and_then(|v| v.as_object()).is_some_and(|o| {
+            o.contains_key("output_mode") || o.contains_key("ls_deadzone") || o.contains_key("remaps")
+        });
+        if looks_like_v2 {
+            return import_python_v2_profiles_json(trimmed);
+        }
+        let list: Vec<ControllerProfile> = serde_json::from_value(val)
+            .map_err(|e| format!("Invalid profile list JSON: {e}"))?;
+        return Ok(list);
+    }
+    Err("Unsupported profile file structure".to_string())
 }
 
 fn is_win32_process_alive(pid: u32) -> bool {
@@ -2519,13 +2958,20 @@ fn apply_foreground_profile_transition(
         *standby_profile_idx = match_idx;
 
         for s in slots.iter_mut() {
-            if s.pre_game_profile_idx.is_none() && s.profile_idx != match_idx {
+            let slot_match = profiles
+                .iter()
+                .position(|p| {
+                    p.matches_executable(exe_name)
+                        && transport_matches_preference(s.is_bluetooth, p.transport_preference)
+                })
+                .unwrap_or(match_idx);
+            if s.pre_game_profile_idx.is_none() && s.profile_idx != slot_match {
                 s.pre_game_profile_idx = Some(s.profile_idx);
             }
-            s.profile_idx = match_idx;
+            s.profile_idx = slot_match;
             s.status_message = format!(
                 "Auto-switched to '{}' ({exe_name})",
-                profiles[match_idx].name
+                profiles[slot_match].name
             );
         }
         *last_system_notice = format!("Auto-switched to '{}' ({exe_name})", profiles[match_idx].name);
@@ -2699,9 +3145,17 @@ fn discover_and_promote_slots(
     vigem_bus: &mut Option<VigemBusConnection>,
     hidhide: &mut HidHideController,
     reconnect_memory: &BTreeMap<String, ReconnectSlotState>,
+    idle_parked_bt_ids: &mut BTreeSet<String>,
 ) {
     for slot in slots.iter_mut() {
-        if slot.is_bluetooth && has_active_usb_candidate(api, Some(&slot.mac_address)) {
+        let allow_usb_upgrade = profiles
+            .get(slot.profile_idx)
+            .map(|p| p.transport_preference != TransportPreference::BluetoothOnly)
+            .unwrap_or(true);
+        if slot.is_bluetooth
+            && allow_usb_upgrade
+            && has_active_usb_candidate(api, Some(&slot.mac_address))
+        {
             let empty = BTreeSet::new();
             if let Ok(new_dev) =
                 SonyGamepadDevice::open_best_candidate(api, Some(&slot.mac_address), &empty)
@@ -2715,12 +3169,20 @@ fn discover_and_promote_slots(
                     slot.is_bluetooth = false;
                     slot.is_dualsense_family = is_ds_fam;
                     slot.device_path = new_usb_path.clone();
+                    slot.last_activity_at = Instant::now();
                     slot.io = Some(SlotIoHandle::spawn(
                         slot.slot_index,
                         new_dev,
                         io_event_tx.clone(),
                     ));
                     slot.transport_hint.clear();
+                    if slot.pre_game_profile_idx.is_none() {
+                        if let Some(pref_usb_idx) =
+                            resolve_preferred_profile_idx(known_map, &slot.id_key, false, profiles)
+                        {
+                            slot.profile_idx = pref_usb_idx;
+                        }
+                    }
                     if slot.virtual_pad.is_some() {
                         let auto_cloak = profiles
                             .get(slot.profile_idx)
@@ -2756,15 +3218,26 @@ fn discover_and_promote_slots(
             break;
         };
 
+        // FIX #58: Use MAC, serial, or compact hardware key -- never a raw 90-char \\?\HID#... path.
         let id_key = if dev.mac_address != "Unavailable" {
             dev.mac_address.clone()
         } else if !dev.candidate.serial_normalized.is_empty() {
             dev.candidate.serial_normalized.clone()
         } else {
-            dev.candidate.device_path.to_ascii_uppercase()
+            compact_controller_id_from_path(
+                dev.candidate.pid,
+                dev.candidate.is_bluetooth,
+                &dev.candidate.device_path,
+            )
         };
 
         claimed_lower.insert(dev.candidate.device_path.to_ascii_lowercase());
+        if dev.candidate.is_bluetooth && idle_parked_bt_ids.contains(&id_key) {
+            continue;
+        }
+        if !dev.candidate.is_bluetooth {
+            idle_parked_bt_ids.remove(&id_key);
+        }
         if slots.iter().any(|existing| existing.id_key == id_key) {
             continue;
         }
@@ -2825,6 +3298,7 @@ fn discover_and_promote_slots(
         let mem_opt = reconnect_memory.get(&id_key).copied();
         let restored_prof_idx = mem_opt
             .map(|m| m.profile_idx.min(profiles.len().saturating_sub(1)))
+            .or_else(|| resolve_preferred_profile_idx(known_map, &id_key, is_bt, profiles))
             .unwrap_or(initial_profile_idx);
 
         let next_idx = allocate_free_slot_index(slots);
@@ -3051,10 +3525,27 @@ fn active_slot_has_baseline(
         .unwrap_or(false)
 }
 
+pub fn is_legacy_raw_or_virtual_id_key(id_key: &str) -> bool {
+    let t = id_key.trim();
+    t.starts_with(r"\\?\")
+        || t.starts_with(r"\??\")
+        || t.to_ascii_uppercase().starts_with("HID\\")
+        || ((t.contains("VID_") || t.contains("PID_")) && has_virtual_pnp_ancestor(t))
+}
+
 fn load_known_controllers(appdata_dir: &Path) -> BTreeMap<String, KnownControllerRecord> {
     let p = appdata_dir.join("known_controllers.json");
     let list: Vec<KnownControllerRecord> = read_json_with_backup(&p).unwrap_or_default();
-    list.into_iter().map(|r| (r.id_key.clone(), r)).collect()
+    let orig_len = list.len();
+    let map: BTreeMap<String, KnownControllerRecord> = list
+        .into_iter()
+        .filter(|r| !is_legacy_raw_or_virtual_id_key(&r.id_key))
+        .map(|r| (r.id_key.clone(), r))
+        .collect();
+    if map.len() != orig_len {
+        save_known_controllers(appdata_dir, &map);
+    }
+    map
 }
 
 fn save_known_controllers(appdata_dir: &Path, map: &BTreeMap<String, KnownControllerRecord>) {
@@ -3346,6 +3837,274 @@ mod tests {
         assert!(!snap2.audio_haptics.game_only_process_loopback);
         sup2.shutdown();
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn calibration_safety_gates_reject_uncalibrated_or_incomplete_sweep_and_lock_nvs() {
+        let mut usb_slot = make_test_slot(0, "02:00:00:00:00:10");
+        usb_slot.is_bluetooth = false;
+
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::StartUsbSession);
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::BeginCenterSampling);
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::RecordCenterSample);
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::ApplyCenterToTempRam);
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::BeginRangeSampling);
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::ApplyRangeToTempRam);
+        assert_eq!(
+            usb_slot.calib_session.as_ref().map(|s| s.stage),
+            Some(CalibrationStage::RamSandboxActive)
+        );
+
+        // 1. Uncalibrated slot (drift_pct() == 0.0 fallback) must NOT pass verification (#42)
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::ArmFirstNvsConfirmation);
+        assert_eq!(
+            usb_slot.calib_session.as_ref().map(|s| s.stage),
+            Some(CalibrationStage::RamSandboxActive)
+        );
+
+        // 2. Stale pre-RAM calibration must NOT pass verification (#42)
+        usb_slot.calibrated_once = true;
+        usb_slot.calibrated_since_ram_write = false;
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::ArmFirstNvsConfirmation);
+        assert_eq!(
+            usb_slot.calib_session.as_ref().map(|s| s.stage),
+            Some(CalibrationStage::RamSandboxActive)
+        );
+
+        // 3. Post-RAM Hands-Off calibration completes, but < 24 circularity sectors still blocks
+        for ax in &mut usb_slot.axes[0..4] {
+            ax.calib_samples = vec![0.01, -0.01, 0.005];
+        }
+        usb_slot.finish_hands_off_calibration();
+        assert!(usb_slot.calibrated_since_ram_write);
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::ArmFirstNvsConfirmation);
+        assert_eq!(
+            usb_slot.calib_session.as_ref().map(|s| s.stage),
+            Some(CalibrationStage::RamSandboxActive)
+        );
+
+        // 4. Fill >= 24 sectors around unit circle -> verification passes to AwaitingSecondNvsConfirmation
+        for i in 0..30 {
+            let ang = (i as f64) * (std::f64::consts::TAU / 30.0);
+            usb_slot.left_circ.record(ang.cos(), ang.sin());
+            usb_slot.right_circ.record(ang.cos(), ang.sin());
+        }
+        handle_stick_calibration_step(&mut usb_slot, StickCalibCommand::ArmFirstNvsConfirmation);
+        assert_eq!(
+            usb_slot.calib_session.as_ref().map(|s| s.stage),
+            Some(CalibrationStage::AwaitingSecondNvsConfirmation)
+        );
+
+        // 5. CommitPermanentNvs stays safety-locked (#42) and never transitions to NvsCommitted
+        handle_stick_calibration_step(
+            &mut usb_slot,
+            StickCalibCommand::CommitPermanentNvs {
+                second_confirm_checked: true,
+            },
+        );
+        assert_eq!(
+            usb_slot.calib_session.as_ref().map(|s| s.stage),
+            Some(CalibrationStage::AwaitingSecondNvsConfirmation)
+        );
+        assert!(usb_slot.status_message.contains("safety-locked"));
+    }
+
+    #[test]
+    fn dsx_threshold_transport_lock_idle_timeout_profile_import_and_per_pad_memory() {
+        // 1. DSX TriggerThreshold scales half-pull (0.51) to 1.0 when threshold == 128 (#34)
+        assert!((apply_dsx_trigger_threshold(0.51, Some(128)) - 1.0).abs() < 1e-6);
+        assert!((apply_dsx_trigger_threshold(0.40, None) - 0.40).abs() < 1e-6);
+
+        // 2. TransportPreference enforcement (#34)
+        assert!(!transport_matches_preference(true, TransportPreference::UsbOnly));
+        assert!(!transport_matches_preference(false, TransportPreference::BluetoothOnly));
+        assert!(transport_matches_preference(true, TransportPreference::Any));
+
+        let mut usb_only_prof = ControllerProfile::default();
+        usb_only_prof.transport_preference = TransportPreference::UsbOnly;
+        let profiles = vec![usb_only_prof];
+        let mut bt_slot = make_test_slot(0, "02:00:11:22:33:01");
+        bt_slot.is_bluetooth = true;
+        let mut send_in = Win32SendInput::new();
+        let frame = UnifiedPadInput {
+            host_time_sec: 0.020,
+            sensor_dt_sec: Some(0.004),
+            lx: 0.0,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            l2: 0.5,
+            r2: 0.5,
+            raw_gyro: [0; 3],
+            raw_accel: [0, 8192, 0],
+            gyro_rad_s: [0.0; 3],
+            accel_m_s2: [0.0, 9.81, 0.0],
+            roll_deg: 0.0,
+            pitch_deg: 0.0,
+            touch: [TouchFinger::default(); 2],
+            pressed_mask: 0,
+        };
+        let _ = bt_slot.ingest_unified_frame(
+            &frame,
+            None,
+            &profiles,
+            &ChatterConfig::default(),
+            &mut send_in,
+            None,
+            (0, 0),
+        );
+        assert!(bt_slot.status_message.contains("requires Wired USB"));
+
+        // 3. Bluetooth Idle Auto-Off predicate & BTH_ADDR u64 MAC parser (#34)
+        assert!(!has_exceeded_idle_timeout(false, 5, Duration::from_secs(600)));
+        assert!(!has_exceeded_idle_timeout(true, 0, Duration::from_secs(600)));
+        assert!(has_exceeded_idle_timeout(true, 5, Duration::from_secs(301)));
+        assert_eq!(
+            parse_mac_to_bth_addr_u64("02:00:11:22:33:01"),
+            Some(0x0000_0200_1122_3301)
+        );
+
+        // 4. DS4Windows XML & DSX JSON file importer + per-controller USB/BT preferred profiles (#34, #39)
+        let tmp_dir = std::env::temp_dir().join("auraforge_batch5_import_and_prefs_test");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let xml_path = tmp_dir.join("ds4w_sample.xml");
+        fs::write(
+            &xml_path,
+            "<DS4Windows><ContType>DS4</ContType><LSDeadZone>12</LSDeadZone><Color>10,200,90</Color></DS4Windows>",
+        )
+        .unwrap();
+
+        let dsx_path = tmp_dir.join("dsx_sample.json");
+        fs::write(
+            &dsx_path,
+            r#"{"ProfileName":"Imported DSX Rig","LeftTriggerMode":"Rigid","RightTriggerMode":"Weapon","LedRed":240,"LedGreen":80,"LedBlue":20}"#,
+        )
+        .unwrap();
+
+        let seed_known = vec![KnownControllerRecord {
+            id_key: "02:00:11:22:33:01".to_string(),
+            nickname: "Bench Pad".to_string(),
+            model_name: "Sony DualSense".to_string(),
+            board_revision: "BDM-050".to_string(),
+            firmware_str: "0x0110002A".to_string(),
+            preferred_usb_profile: None,
+            preferred_bt_profile: None,
+            last_transport: "BT".to_string(),
+            last_battery_pct: 80,
+            last_seen_unix_sec: 1,
+        }];
+        fs::write(
+            tmp_dir.join("known_controllers.json"),
+            serde_json::to_string_pretty(&seed_known).unwrap(),
+        )
+        .unwrap();
+
+        let mut sup = EngineSupervisor::start_with_appdata_dir(tmp_dir.clone());
+        sup.send_command(EngineCommand::ImportProfileFromPath(xml_path));
+        sup.send_command(EngineCommand::ImportProfileFromPath(dsx_path));
+        sup.send_command(EngineCommand::SetControllerPreferredProfiles {
+            id_key: "02:00:11:22:33:01".to_string(),
+            usb_profile: Some("Imported DSX Rig".to_string()),
+            bt_profile: Some("ds4w_sample".to_string()),
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut imported_ok = false;
+        while Instant::now() < deadline {
+            let s = sup.snapshot();
+            let has_dsx = s.profiles.iter().any(|p| {
+                p.name == "Imported DSX Rig"
+                    && p.l2_effect == TriggerEffect::Rigid
+                    && p.lightbar_rgb == [240, 80, 20]
+            });
+            let has_xml = s.profiles.iter().any(|p| p.name == "ds4w_sample");
+            let saved_prefs = s.known_controllers.iter().any(|k| {
+                k.preferred_usb_profile.as_deref() == Some("Imported DSX Rig")
+                    && k.preferred_bt_profile.as_deref() == Some("ds4w_sample")
+            });
+            if has_dsx && has_xml && saved_prefs {
+                imported_ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(imported_ok, "Imported DS4W/DSX profiles or per-pad prefs did not persist");
+
+        sup.shutdown();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn prunes_legacy_raw_hid_paths_and_forgets_controller() {
+        let tmp_dir = std::env::temp_dir().join("auraforge_fix58_prune_known_test");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let bogus_key =
+            r"\\?\HID#VID_054C&PID_05C4&REV_0100#2&BE03103&0&0000#{4D1E55B2-F16F-11CF-88CB-001111000030}"
+                .to_string();
+        let seed = vec![
+            KnownControllerRecord {
+                id_key: bogus_key.clone(),
+                nickname: "Phantom ViGEm DS4".to_string(),
+                model_name: "Sony DualShock 4 v1".to_string(),
+                board_revision: "N/A".to_string(),
+                firmware_str: "Hidden".to_string(),
+                preferred_usb_profile: None,
+                preferred_bt_profile: None,
+                last_transport: "USB".to_string(),
+                last_battery_pct: 100,
+                last_seen_unix_sec: 1,
+            },
+            KnownControllerRecord {
+                id_key: "02:00:11:22:33:01".to_string(),
+                nickname: "Real Pad".to_string(),
+                model_name: "Sony DualSense".to_string(),
+                board_revision: "BDM-050".to_string(),
+                firmware_str: "0x0110002A".to_string(),
+                preferred_usb_profile: None,
+                preferred_bt_profile: None,
+                last_transport: "BT".to_string(),
+                last_battery_pct: 85,
+                last_seen_unix_sec: 2,
+            },
+        ];
+        fs::write(
+            tmp_dir.join("known_controllers.json"),
+            serde_json::to_string_pretty(&seed).unwrap(),
+        )
+        .unwrap();
+
+        let mut sup = EngineSupervisor::start_with_appdata_dir(tmp_dir.clone());
+        let initial_known = sup.snapshot().known_controllers.clone();
+        assert!(!initial_known.iter().any(|k| k.id_key == bogus_key));
+        assert!(initial_known.iter().any(|k| k.id_key == "02:00:11:22:33:01"));
+
+        sup.send_command(EngineCommand::ForgetKnownController {
+            id_key: "02:00:11:22:33:01".to_string(),
+        });
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            if !sup
+                .snapshot()
+                .known_controllers
+                .iter()
+                .any(|k| k.id_key == "02:00:11:22:33:01")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!sup
+            .snapshot()
+            .known_controllers
+            .iter()
+            .any(|k| k.id_key == "02:00:11:22:33:01"));
+
+        sup.shutdown();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

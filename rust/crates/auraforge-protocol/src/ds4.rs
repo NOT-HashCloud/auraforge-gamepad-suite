@@ -14,6 +14,24 @@ pub const DS4_V1_PID: u16 = 0x05C4;
 pub const DS4_V2_PID: u16 = 0x09CC;
 pub const DS4_DONGLE_PID: u16 = 0x0BA0;
 
+/// FIX #58: Extracts `XX:XX:XX:XX:XX:XX` controller MAC from DualShock 4 USB Feature Report `0x12` (16 bytes).
+pub fn parse_ds4_usb_mac_0x12(buf: &[u8]) -> Result<String, DualSenseDecodeError> {
+    if buf.len() < 7 {
+        return Err(DualSenseDecodeError::PacketTooShort);
+    }
+    if buf[0] != 0x12 {
+        return Err(DualSenseDecodeError::UnsupportedReportId(buf[0]));
+    }
+    let mac = [buf[6], buf[5], buf[4], buf[3], buf[2], buf[1]];
+    if mac.iter().all(|&b| b == 0) {
+        return Err(DualSenseDecodeError::InvalidCalibration);
+    }
+    Ok(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Ds4Buttons {
     pub cross: bool,

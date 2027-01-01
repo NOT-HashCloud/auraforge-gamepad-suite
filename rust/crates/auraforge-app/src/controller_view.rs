@@ -59,7 +59,7 @@ pub fn draw_dualsense_hero(
     desired_height: f32,
 ) -> ControllerViewOutput {
     let mut out = ControllerViewOutput::default();
-    let avail_w = ui.available_width().max(420.0);
+    let avail_w = ui.available_width().max(240.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, desired_height), Sense::click());
     let p = ui.painter_at(rect);
 
