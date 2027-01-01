@@ -15,10 +15,13 @@ $CliExe = Join-Path ($RustDir) "target\release\auraforge-cli.exe" ;
 Get-Item ($AppExe), ($CliExe) | Select-Object Name, @{Name="SizeMB";Expression={[Math]::Round($_.Length/1MB, 2)}} | Format-Table -AutoSize ;
 
 $Iscc = @(
+    (Get-Command "iscc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
     "C:\Program Files\Inno Setup 6\ISCC.exe",
-    "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
-) | Where-Object { Test-Path ($_) } | Select-Object -First 1 ;
+    (Join-Path ($env:LOCALAPPDATA) "Programs\Inno Setup 6\ISCC.exe"),
+    "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+    (Join-Path ($env:LOCALAPPDATA) "Programs\Inno Setup 7\ISCC.exe")
+) | Where-Object { $_ -and (Test-Path ($_)) } | Select-Object -First 1 ;
 
 Set-Location ($RepoRoot) ;
 if ($Iscc) {
