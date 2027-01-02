@@ -855,7 +855,7 @@ fn render_remapper_tab(
         slot,
         Some(state.selected_remap_btn),
         true,
-        290.0,
+        320.0,
     );
     if let Some(clicked) = res.clicked_button {
         state.selected_remap_btn = clicked;
