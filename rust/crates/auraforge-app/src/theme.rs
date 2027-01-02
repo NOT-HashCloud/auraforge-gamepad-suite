@@ -1,8 +1,10 @@
-//! Commercial Hardware Companion Design System (`auraforge-app::theme`):
-//! - Layered dark surfaces (`canvas` -> `sidebar` -> `card` -> `control_well`) with modern
+//! Commercial Hardware Companion Design System (`auraforge-app::theme`, FIX #65):
+//! - Layered dark/light surfaces (`canvas` -> `sidebar` -> `card` -> `control_well`) with modern
 //!   `10px` card rounding, `6px` control rounding, crisp `1px` borders, and native Windows 11
 //!   `Segoe UI` + `Cascadia Mono` typography.
 //! - Enforces `>= 4.5:1` contrast floor across all 4 surface presets & single-accent choices.
+//! - Stores DSX/DS4Windows-inspired controller preview styles, standby overview modes, DualSense
+//!   colorways, button prompt glyphs, glow intensity, overlay toggles, and layout density.
 
 use std::fs;
 use std::path::Path;
@@ -125,12 +127,197 @@ impl AccentChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ControllerVisualStyle {
+    #[default]
+    SculptedTwoTone,
+    BlueprintCad,
+    MidnightStealth,
+    HardwareXRay,
+}
+
+impl ControllerVisualStyle {
+    pub const ALL: [ControllerVisualStyle; 4] = [
+        Self::SculptedTwoTone,
+        Self::BlueprintCad,
+        Self::MidnightStealth,
+        Self::HardwareXRay,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SculptedTwoTone => "Sculpted Two-Tone",
+            Self::BlueprintCad => "Blueprint CAD",
+            Self::MidnightStealth => "Midnight Stealth",
+            Self::HardwareXRay => "Hardware X-Ray",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StandbyOverviewMode {
+    #[default]
+    InteractiveController,
+    CleanStatusCard,
+}
+
+impl StandbyOverviewMode {
+    pub const ALL: [StandbyOverviewMode; 2] = [Self::InteractiveController, Self::CleanStatusCard];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InteractiveController => "Interactive Controller",
+            Self::CleanStatusCard => "Clean Status Card",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ControllerShellColorway {
+    #[default]
+    ClassicWhite,
+    MidnightBlack,
+    CosmicRed,
+    StarlightBlue,
+    GalacticPurple,
+    CobaltBlue,
+    SterlingSilver,
+    EdgePro,
+}
+
+impl ControllerShellColorway {
+    pub const ALL: [ControllerShellColorway; 8] = [
+        Self::ClassicWhite,
+        Self::MidnightBlack,
+        Self::CosmicRed,
+        Self::StarlightBlue,
+        Self::GalacticPurple,
+        Self::CobaltBlue,
+        Self::SterlingSilver,
+        Self::EdgePro,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClassicWhite => "Classic White",
+            Self::MidnightBlack => "Midnight Black",
+            Self::CosmicRed => "Cosmic Red",
+            Self::StarlightBlue => "Starlight Blue",
+            Self::GalacticPurple => "Galactic Purple",
+            Self::CobaltBlue => "Cobalt Blue",
+            Self::SterlingSilver => "Sterling Silver",
+            Self::EdgePro => "DualSense Edge",
+        }
+    }
+
+    pub fn swatch_color(self) -> Color32 {
+        match self {
+            Self::ClassicWhite => Color32::from_rgb(232, 238, 247),
+            Self::MidnightBlack => Color32::from_rgb(38, 44, 56),
+            Self::CosmicRed => Color32::from_rgb(168, 34, 62),
+            Self::StarlightBlue => Color32::from_rgb(76, 152, 208),
+            Self::GalacticPurple => Color32::from_rgb(104, 64, 174),
+            Self::CobaltBlue => Color32::from_rgb(40, 82, 186),
+            Self::SterlingSilver => Color32::from_rgb(184, 193, 206),
+            Self::EdgePro => Color32::from_rgb(242, 245, 252),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PromptGlyphStyle {
+    #[default]
+    PlayStation,
+    Xbox,
+    Dual,
+}
+
+impl PromptGlyphStyle {
+    pub const ALL: [PromptGlyphStyle; 3] = [Self::PlayStation, Self::Xbox, Self::Dual];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PlayStation => "PlayStation (PS)",
+            Self::Xbox => "Xbox (A/B/X/Y)",
+            Self::Dual => "Dual (PS + Xbox)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LightbarGlowLevel {
+    Off,
+    #[default]
+    Subtle,
+    Vivid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiDensity {
+    #[default]
+    Standard,
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerStyleSettings {
+    pub visual_style: ControllerVisualStyle,
+    pub standby_mode: StandbyOverviewMode,
+    pub colorway: ControllerShellColorway,
+    pub prompt_glyphs: PromptGlyphStyle,
+    pub lightbar_glow: LightbarGlowLevel,
+    pub show_edge_paddles: bool,
+    pub show_hud_badges: bool,
+    pub show_mapped_badges: bool,
+    pub show_stick_deadzone_rings: bool,
+}
+
+impl Default for ControllerStyleSettings {
+    fn default() -> Self {
+        Self {
+            visual_style: ControllerVisualStyle::SculptedTwoTone,
+            standby_mode: StandbyOverviewMode::InteractiveController,
+            colorway: ControllerShellColorway::ClassicWhite,
+            prompt_glyphs: PromptGlyphStyle::PlayStation,
+            lightbar_glow: LightbarGlowLevel::Subtle,
+            show_edge_paddles: true,
+            show_hud_badges: true,
+            show_mapped_badges: true,
+            show_stick_deadzone_rings: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiThemeConfig {
     pub surface: SurfacePreset,
     pub accent_choice: AccentChoice,
     pub custom_accent_hex: String,
     pub text_scale: f32,
+    #[serde(default)]
+    pub controller_style: ControllerVisualStyle,
+    #[serde(default)]
+    pub standby_mode: StandbyOverviewMode,
+    #[serde(default)]
+    pub shell_colorway: ControllerShellColorway,
+    #[serde(default)]
+    pub prompt_glyphs: PromptGlyphStyle,
+    #[serde(default)]
+    pub lightbar_glow: LightbarGlowLevel,
+    #[serde(default)]
+    pub ui_density: UiDensity,
+    #[serde(default = "default_true")]
+    pub show_edge_paddles: bool,
+    #[serde(default = "default_true")]
+    pub show_controller_hud_badges: bool,
+    #[serde(default = "default_true")]
+    pub show_mapped_badges: bool,
+    #[serde(default = "default_true")]
+    pub show_stick_deadzone_rings: bool,
 }
 
 impl Default for UiThemeConfig {
@@ -140,6 +327,16 @@ impl Default for UiThemeConfig {
             accent_choice: AccentChoice::CobaltBlue,
             custom_accent_hex: "#3B82F6".to_string(),
             text_scale: 1.0,
+            controller_style: ControllerVisualStyle::SculptedTwoTone,
+            standby_mode: StandbyOverviewMode::InteractiveController,
+            shell_colorway: ControllerShellColorway::ClassicWhite,
+            prompt_glyphs: PromptGlyphStyle::PlayStation,
+            lightbar_glow: LightbarGlowLevel::Subtle,
+            ui_density: UiDensity::Standard,
+            show_edge_paddles: true,
+            show_controller_hud_badges: true,
+            show_mapped_badges: true,
+            show_stick_deadzone_rings: true,
         }
     }
 }
@@ -156,7 +353,37 @@ impl UiThemeConfig {
     pub fn save(&self, appdata_dir: &Path) {
         let _ = fs::create_dir_all(appdata_dir);
         if let Ok(txt) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(appdata_dir.join("ui_theme.json"), txt);
+            let final_path = appdata_dir.join("ui_theme.json");
+            let tmp_path = appdata_dir.join("ui_theme.json.tmp");
+            if fs::write(&tmp_path, txt).is_ok() {
+                let _ = fs::rename(&tmp_path, &final_path);
+            }
+        }
+    }
+
+    pub fn reset_controller_visual_defaults(&mut self) {
+        self.controller_style = ControllerVisualStyle::SculptedTwoTone;
+        self.standby_mode = StandbyOverviewMode::InteractiveController;
+        self.shell_colorway = ControllerShellColorway::ClassicWhite;
+        self.prompt_glyphs = PromptGlyphStyle::PlayStation;
+        self.lightbar_glow = LightbarGlowLevel::Subtle;
+        self.show_edge_paddles = true;
+        self.show_controller_hud_badges = true;
+        self.show_mapped_badges = true;
+        self.show_stick_deadzone_rings = true;
+    }
+
+    pub fn controller_settings(&self) -> ControllerStyleSettings {
+        ControllerStyleSettings {
+            visual_style: self.controller_style,
+            standby_mode: self.standby_mode,
+            colorway: self.shell_colorway,
+            prompt_glyphs: self.prompt_glyphs,
+            lightbar_glow: self.lightbar_glow,
+            show_edge_paddles: self.show_edge_paddles,
+            show_hud_badges: self.show_controller_hud_badges,
+            show_mapped_badges: self.show_mapped_badges,
+            show_stick_deadzone_rings: self.show_stick_deadzone_rings,
         }
     }
 
@@ -254,11 +481,13 @@ pub struct Palette {
     pub warn: Color32,
     pub fail: Color32,
     pub untested: Color32,
+    pub controller: ControllerStyleSettings,
 }
 
 pub fn build_palette(cfg: &UiThemeConfig) -> Palette {
     let accent = cfg.accent_color32();
     let accent_soft = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34);
+    let controller = cfg.controller_settings();
     match cfg.surface {
         SurfacePreset::ObsidianDark => Palette {
             is_light: false,
@@ -276,6 +505,7 @@ pub fn build_palette(cfg: &UiThemeConfig) -> Palette {
             warn: Color32::from_rgb(245, 158, 11),
             fail: Color32::from_rgb(239, 68, 68),
             untested: Color32::from_rgb(148, 158, 178),
+            controller,
         },
         SurfacePreset::OledPureBlack => Palette {
             is_light: false,
@@ -293,6 +523,7 @@ pub fn build_palette(cfg: &UiThemeConfig) -> Palette {
             warn: Color32::from_rgb(245, 158, 11),
             fail: Color32::from_rgb(239, 68, 68),
             untested: Color32::from_rgb(148, 156, 172),
+            controller,
         },
         SurfacePreset::SlateStudio => Palette {
             is_light: false,
@@ -310,6 +541,7 @@ pub fn build_palette(cfg: &UiThemeConfig) -> Palette {
             warn: Color32::from_rgb(245, 158, 11),
             fail: Color32::from_rgb(239, 68, 68),
             untested: Color32::from_rgb(150, 168, 194),
+            controller,
         },
         SurfacePreset::DaylightHighContrast => Palette {
             is_light: true,
@@ -327,6 +559,7 @@ pub fn build_palette(cfg: &UiThemeConfig) -> Palette {
             warn: Color32::from_rgb(180, 83, 9),
             fail: Color32::from_rgb(185, 28, 28),
             untested: Color32::from_rgb(82, 92, 110),
+            controller,
         },
     }
 }
@@ -385,6 +618,10 @@ pub fn apply_unslop_style(ctx: &egui::Context, cfg: &UiThemeConfig) -> Palette {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, pal.text_primary);
 
     let scale = cfg.text_scale.clamp(0.85, 1.35);
+    let (item_sp, btn_pad) = match cfg.ui_density {
+        UiDensity::Standard => (egui::vec2(10.0, 8.0), egui::vec2(12.0, 6.5)),
+        UiDensity::Compact => (egui::vec2(8.0, 5.5), egui::vec2(9.5, 4.5)),
+    };
     ctx.all_styles_mut(|style| {
         style.visuals = visuals.clone();
         style
@@ -402,8 +639,8 @@ pub fn apply_unslop_style(ctx: &egui::Context, cfg: &UiThemeConfig) -> Palette {
         style
             .text_styles
             .insert(TextStyle::Monospace, FontId::monospace(12.5 * scale));
-        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 6.5);
+        style.spacing.item_spacing = item_sp;
+        style.spacing.button_padding = btn_pad;
         style.spacing.slider_width = 165.0;
     });
 
@@ -481,11 +718,35 @@ mod tests {
                     "#111115".to_string()
                 },
                 text_scale: 1.0,
+                ..UiThemeConfig::default()
             };
             let pal = build_palette(&cfg);
             assert!(contrast_ratio(pal.text_primary, pal.panel) >= 4.5);
             assert!(contrast_ratio(pal.text_secondary, pal.panel) >= 4.5);
             assert!(contrast_ratio(pal.accent, pal.panel) >= 4.5);
         }
+    }
+
+    #[test]
+    fn legacy_theme_json_deserializes_with_customization_defaults() {
+        let old_json = r##"{
+            "surface": "OledPureBlack",
+            "accent_choice": "Emerald",
+            "custom_accent_hex": "#10B981",
+            "text_scale": 1.1
+        }"##;
+        let parsed: UiThemeConfig =
+            serde_json::from_str(old_json).expect("legacy ui_theme.json must load cleanly");
+        assert_eq!(parsed.surface, SurfacePreset::OledPureBlack);
+        assert_eq!(parsed.accent_choice, AccentChoice::Emerald);
+        assert_eq!(parsed.controller_style, ControllerVisualStyle::SculptedTwoTone);
+        assert_eq!(parsed.standby_mode, StandbyOverviewMode::InteractiveController);
+        assert_eq!(parsed.shell_colorway, ControllerShellColorway::ClassicWhite);
+        assert_eq!(parsed.prompt_glyphs, PromptGlyphStyle::PlayStation);
+        assert_eq!(parsed.lightbar_glow, LightbarGlowLevel::Subtle);
+        assert!(parsed.show_edge_paddles);
+        assert!(parsed.show_controller_hud_badges);
+        assert!(parsed.show_mapped_badges);
+        assert!(parsed.show_stick_deadzone_rings);
     }
 }

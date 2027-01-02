@@ -33,8 +33,9 @@ use crate::support_report::{
     export_support_report_to_default_dir, get_support_reports_dir, open_folder_in_explorer,
 };
 use crate::theme::{
-    contrast_ratio, show_card, show_well, well_frame, AccentChoice, Palette, SurfacePreset,
-    UiThemeConfig,
+    build_palette, contrast_ratio, show_card, show_well, well_frame, AccentChoice,
+    ControllerShellColorway, ControllerVisualStyle, LightbarGlowLevel, Palette, PromptGlyphStyle,
+    StandbyOverviewMode, SurfacePreset, UiDensity, UiThemeConfig,
 };
 use crate::widgets::{
     danger_button, draw_sidebar_brand, labeled_slider, labeled_switch, metric_tile,
@@ -79,6 +80,7 @@ pub struct AppUiState {
     pub last_scroll_content_rect: egui::Rect,
     pub last_panel_max_x: f32,
     pub last_support_report_status: Option<String>,
+    pub settings_preview_standby: bool,
     pub nickname_drafts: std::collections::BTreeMap<String, String>,
 }
 
@@ -100,6 +102,7 @@ impl Default for AppUiState {
             last_scroll_content_rect: egui::Rect::NOTHING,
             last_panel_max_x: 0.0,
             last_support_report_status: None,
+            settings_preview_standby: false,
             nickname_drafts: std::collections::BTreeMap::new(),
         }
     }
@@ -1853,6 +1856,19 @@ fn render_settings_tab(
                 theme_changed = true;
             }
             ui.add_space(6.0);
+            ui.label(RichText::new("Layout Density").size(12.0).color(pal.text_secondary));
+            if segmented_control(
+                ui,
+                pal,
+                &mut theme_cfg.ui_density,
+                &[
+                    ("Standard", UiDensity::Standard),
+                    ("Compact", UiDensity::Compact),
+                ],
+            ) {
+                theme_changed = true;
+            }
+            ui.add_space(6.0);
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
@@ -2160,6 +2176,212 @@ fn render_settings_tab(
             });
             ui.add_space(6.0);
         }
+    });
+
+    ui.add_space(14.0);
+
+    // FIX #65: Controller Preview Styles & DSX/DS4Windows Customization Suite (live preview).
+    show_card(ui, pal, |ui| {
+        section_header(
+            ui,
+            pal,
+            "Controller Visuals & Standby Preview Customization",
+            "Pick your controller visual style, standby overview mode, DualSense colorway, prompt glyphs & overlays.",
+        );
+
+        let preview_prof = snap.profiles.get(prof_idx).cloned().unwrap_or_default();
+        let preview_pal = build_palette(theme_cfg);
+
+        ui.columns(2, |cols| {
+            let left_ui = &mut cols[0];
+            left_ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(!state.settings_preview_standby, "Controller Map")
+                    .clicked()
+                {
+                    state.settings_preview_standby = false;
+                }
+                if ui
+                    .selectable_label(state.settings_preview_standby, "Standby Card")
+                    .clicked()
+                {
+                    state.settings_preview_standby = true;
+                }
+                if ui.button("Reset Visuals").clicked() {
+                    theme_cfg.reset_controller_visual_defaults();
+                    state.settings_preview_standby = false;
+                    theme_changed = true;
+                }
+            });
+            left_ui.add_space(6.0);
+
+            let mut preview_pal_live = preview_pal;
+            if state.settings_preview_standby {
+                preview_pal_live.controller.standby_mode = StandbyOverviewMode::CleanStatusCard;
+            }
+            let _ = draw_dualsense_hero(
+                left_ui,
+                preview_pal_live,
+                &preview_prof,
+                None,
+                Some(PhysicalButton::R1),
+                !state.settings_preview_standby,
+                288.0,
+            );
+
+            let right_ui = &mut cols[1];
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new("Controller Visual Style")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            right_ui.horizontal_wrapped(|ui| {
+                for st in ControllerVisualStyle::ALL {
+                    if ui
+                        .selectable_label(theme_cfg.controller_style == st, st.label())
+                        .clicked()
+                    {
+                        theme_cfg.controller_style = st;
+                        state.settings_preview_standby = false;
+                        theme_changed = true;
+                    }
+                }
+            });
+
+            right_ui.add_space(6.0);
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new("Standby Overview Mode (Idle)")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            right_ui.horizontal_wrapped(|ui| {
+                for mode in StandbyOverviewMode::ALL {
+                    if ui
+                        .selectable_label(theme_cfg.standby_mode == mode, mode.label())
+                        .clicked()
+                    {
+                        theme_cfg.standby_mode = mode;
+                        state.settings_preview_standby =
+                            mode == StandbyOverviewMode::CleanStatusCard;
+                        theme_changed = true;
+                    }
+                }
+            });
+
+            right_ui.add_space(6.0);
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new("DualSense Shell Colorway (DSX)")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            right_ui.horizontal_wrapped(|ui| {
+                for cw in ControllerShellColorway::ALL {
+                    let sw = cw.swatch_color();
+                    let selected = theme_cfg.shell_colorway == cw;
+                    let resp = ui.selectable_label(selected, format!("   {}", cw.label()));
+                    let dot_pos = egui::Pos2::new(resp.rect.min.x + 9.0, resp.rect.center().y);
+                    ui.painter().circle_filled(dot_pos, 3.8, sw);
+                    ui.painter()
+                        .circle_stroke(dot_pos, 3.8, Stroke::new(0.8, pal.hairline));
+                    if resp.clicked() {
+                        theme_cfg.shell_colorway = cw;
+                        state.settings_preview_standby = false;
+                        theme_changed = true;
+                    }
+                }
+            });
+
+            right_ui.add_space(6.0);
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new("Button Prompt Labels")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            right_ui.horizontal_wrapped(|ui| {
+                for gp in PromptGlyphStyle::ALL {
+                    if ui
+                        .selectable_label(theme_cfg.prompt_glyphs == gp, gp.label())
+                        .clicked()
+                    {
+                        theme_cfg.prompt_glyphs = gp;
+                        state.settings_preview_standby = false;
+                        theme_changed = true;
+                    }
+                }
+            });
+
+            right_ui.add_space(6.0);
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new("Lightbar Ambient Glow")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            if segmented_control(
+                right_ui,
+                pal,
+                &mut theme_cfg.lightbar_glow,
+                &[
+                    ("Off", LightbarGlowLevel::Off),
+                    ("Subtle", LightbarGlowLevel::Subtle),
+                    ("Vivid", LightbarGlowLevel::Vivid),
+                ],
+            ) {
+                state.settings_preview_standby = false;
+                theme_changed = true;
+            }
+
+            right_ui.add_space(8.0);
+            if labeled_switch(
+                right_ui,
+                pal,
+                "Show Edge Paddles",
+                &mut theme_cfg.show_edge_paddles,
+            ) {
+                state.settings_preview_standby = false;
+                theme_changed = true;
+            }
+            if labeled_switch(
+                right_ui,
+                pal,
+                "Hover & Trigger Badges",
+                &mut theme_cfg.show_controller_hud_badges,
+            ) {
+                theme_changed = true;
+            }
+            if labeled_switch(
+                right_ui,
+                pal,
+                "Highlight Mapped Controls",
+                &mut theme_cfg.show_mapped_badges,
+            ) {
+                state.settings_preview_standby = false;
+                theme_changed = true;
+            }
+            if labeled_switch(
+                right_ui,
+                pal,
+                "Stick Deadzone Rings",
+                &mut theme_cfg.show_stick_deadzone_rings,
+            ) {
+                state.settings_preview_standby = false;
+                theme_changed = true;
+            }
+        });
     });
 
     ui.add_space(14.0);
