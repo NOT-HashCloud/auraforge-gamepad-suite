@@ -322,6 +322,9 @@ pub struct ControllerProfile {
     /// Foreground game `.exe` filenames (`"eldenring.exe"`) that auto-activate this profile.
     pub linked_executables: Vec<String>,
     pub transport_preference: TransportPreference,
+    /// Opt-in (#68): Auto-start virtual controller when a linked game opens and stop it when it exits.
+    #[serde(default)]
+    pub auto_start_virtual_pad_with_game: bool,
 }
 
 impl Default for ControllerProfile {
@@ -357,6 +360,7 @@ impl Default for ControllerProfile {
             bindings: BTreeMap::new(),
             linked_executables: Vec::new(),
             transport_preference: TransportPreference::Any,
+            auto_start_virtual_pad_with_game: false,
         }
     }
 }
@@ -521,6 +525,59 @@ pub fn save_v3_profiles(appdata_dir: &Path, profiles: &[ControllerProfile]) -> s
     let v3_path = appdata_dir.join("profiles_v3.json");
     let json = serde_json::to_string_pretty(profiles).map_err(std::io::Error::other)?;
     atomic_write_str_with_backup(&v3_path, &json).map_err(std::io::Error::other)
+}
+
+/// FIX #66: Produces a clean Windows-safe `.json` filename for sharing a single profile.
+pub fn sanitize_profile_filename(profile_name: &str) -> String {
+    let mut stem = String::with_capacity(profile_name.len());
+    let mut prev_underscore = false;
+    for ch in profile_name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            stem.push(ch);
+            prev_underscore = false;
+        } else if (ch.is_whitespace() || ch == '_') && !prev_underscore && !stem.is_empty() {
+            stem.push('_');
+            prev_underscore = true;
+        }
+    }
+    let clean = stem.trim_matches('_');
+    if clean.is_empty() {
+        "AURAForge_Profile.json".to_string()
+    } else {
+        format!("{clean}.json")
+    }
+}
+
+/// FIX #66: Exports one shareable `ControllerProfile` to a standalone `.json` file (atomic write,
+/// strips any directory prefixes from `linked_executables`, and leaves no `.bak` clutter).
+pub fn export_single_profile_to_path(
+    profile: &ControllerProfile,
+    dest_path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create export folder: {e}"))?;
+        }
+    }
+    let mut clean_prof = profile.clone();
+    clean_prof.linked_executables = clean_prof
+        .linked_executables
+        .iter()
+        .map(|s| crate::game_watcher::extract_exe_filename(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let json = serde_json::to_string_pretty(&clean_prof)
+        .map_err(|e| format!("Failed to serialize profile: {e}"))?;
+    let tmp_path = dest_path.with_extension("json.tmp");
+    fs::write(&tmp_path, json.as_bytes())
+        .map_err(|e| format!("Failed to write temporary profile file: {e}"))?;
+    if dest_path.exists() {
+        let _ = fs::remove_file(dest_path);
+    }
+    fs::rename(&tmp_path, dest_path)
+        .map_err(|e| format!("Failed to finalize exported profile: {e}"))
 }
 
 // ---------------- ZERO-FRICTION IMPORTERS (PYTHON v2.1, DS4WINDOWS XML, DSX JSON) ----------------
@@ -893,6 +950,64 @@ mod tests {
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].name, "Minimal Schema");
         assert!(!partial[0].shift_share_media);
+        assert!(!partial[0].auto_start_virtual_pad_with_game);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn export_single_profile_sanitizes_paths_and_roundtrips_json() {
+        let tmp = std::env::temp_dir().join("auraforge_fix66_single_export_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(
+            sanitize_profile_filename("FPS Competitive (Gyro Ratchet)"),
+            "FPS_Competitive_Gyro_Ratchet.json"
+        );
+        assert_eq!(sanitize_profile_filename("   ???   "), "AURAForge_Profile.json");
+
+        let mut prof = ControllerProfile {
+            name: "Shareable Elden Profile".to_string(),
+            output_target: VigemTargetKind::DualShock4Wired,
+            l2_effect: TriggerEffect::preset_by_name("Bow"),
+            r2_effect: TriggerEffect::preset_by_name("Weapon"),
+            lightbar_rgb: [12, 210, 165],
+            auto_start_virtual_pad_with_game: true,
+            linked_executables: vec![
+                ["D:", "Games", "ELDEN RING", "Game", "eldenring.exe"].join("\\"),
+            ],
+            ..ControllerProfile::default()
+        };
+        prof.set_binding(
+            PhysicalButton::EdgePaddleLeft,
+            Some(ButtonBinding {
+                target: RemapTarget::Keyboard(KeyTarget::Space),
+                modifier: BindingModifier::Hold,
+            }),
+        );
+
+        let out_file = tmp.join(sanitize_profile_filename(&prof.name));
+        export_single_profile_to_path(&prof, &out_file).expect("export single profile");
+        assert!(out_file.exists());
+        assert!(!out_file.with_extension("json.tmp").exists());
+
+        let raw = fs::read_to_string(&out_file).unwrap();
+        assert!(!raw.contains("ELDEN RING"));
+        assert!(raw.contains("eldenring.exe"));
+
+        let imported =
+            crate::supervisor::import_profiles_from_file_content("Fallback", "json", &raw)
+                .expect("re-import exported single profile");
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].name, "Shareable Elden Profile");
+        assert_eq!(imported[0].output_target, VigemTargetKind::DualShock4Wired);
+        assert!(imported[0].auto_start_virtual_pad_with_game);
+        assert_eq!(imported[0].linked_executables, vec!["eldenring.exe".to_string()]);
+        assert_eq!(
+            imported[0].get_binding(PhysicalButton::EdgePaddleLeft).unwrap().target,
+            RemapTarget::Keyboard(KeyTarget::Space)
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

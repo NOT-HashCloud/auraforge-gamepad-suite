@@ -265,6 +265,7 @@ pub enum EngineCommand {
     UpdateProfile { profile_idx: usize, profile: ControllerProfile },
     CreateProfile { name: String },
     ImportProfileFromPath(PathBuf),
+    ExportProfileToPath { profile_idx: usize, path: PathBuf },
     DeleteProfile { profile_idx: usize },
     RenameKnownController { id_key: String, nickname: String },
     ForgetKnownController { id_key: String },
@@ -676,6 +677,7 @@ struct ActiveSlot {
     effect_clock: Instant,
     last_activity_at: Instant,
     pre_game_profile_idx: Option<usize>,
+    auto_started_virtual_pad_for_game: bool,
     calibrating_until_sec: Option<f64>,
     calibrated_once: bool,
     calibrated_since_ram_write: bool,
@@ -752,6 +754,7 @@ impl ActiveSlot {
             effect_clock: now,
             last_activity_at: now,
             pre_game_profile_idx: None,
+            auto_started_virtual_pad_for_game: false,
             calibrating_until_sec: None,
             calibrated_once: false,
             calibrated_since_ram_write: false,
@@ -1819,6 +1822,7 @@ fn run_supervisor_worker(
                             if let Some(si) = slot_send_inputs.get_mut(s.slot_index) {
                                 si.release_all();
                             }
+                            s.auto_started_virtual_pad_for_game = false;
                             s.reset_physical_outputs();
                             reconnect_memory.insert(
                                 s.id_key.clone(),
@@ -1847,6 +1851,7 @@ fn run_supervisor_worker(
                             ) {
                                 Ok(vp) => {
                                     s.virtual_pad = Some(vp);
+                                    s.auto_started_virtual_pad_for_game = false;
                                     reconnect_memory.insert(
                                         s.id_key.clone(),
                                         ReconnectSlotState {
@@ -1961,6 +1966,25 @@ fn run_supervisor_worker(
                         Err(e) => {
                             last_system_notice =
                                 format!("Could not read {}: {e}", path.display());
+                        }
+                    }
+                }
+                EngineCommand::ExportProfileToPath { profile_idx, path } => {
+                    // FIX #66: Export single shareable profile JSON file (one file per profile).
+                    if let Some(prof) = profiles.get(profile_idx) {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("profile.json")
+                            .to_string();
+                        match crate::profiles::export_single_profile_to_path(prof, &path) {
+                            Ok(()) => {
+                                last_system_notice =
+                                    format!("Exported profile '{}' -> {fname}", prof.name);
+                            }
+                            Err(e) => {
+                                last_system_notice = format!("Profile export failed: {e}");
+                            }
                         }
                     }
                 }
@@ -2106,6 +2130,17 @@ fn run_supervisor_worker(
                         &mut watched_live_game_pid,
                         &mut last_system_notice,
                     );
+                    sync_auto_virtual_pads_on_foreground_change(
+                        &foreground_exe,
+                        watched_live_game_pid.is_some(),
+                        &profiles,
+                        &mut slots,
+                        &mut vigem_bus,
+                        &mut hidhide,
+                        &mut slot_send_inputs,
+                        &mut reconnect_memory,
+                        &mut last_system_notice,
+                    );
                 }
                 EngineCommand::NotifyForegroundProcess { pid, exe_name } => {
                     foreground_pid = pid;
@@ -2119,6 +2154,17 @@ fn run_supervisor_worker(
                         &mut standby_pre_game_profile_idx,
                         &mut active_game_pid,
                         &mut watched_live_game_pid,
+                        &mut last_system_notice,
+                    );
+                    sync_auto_virtual_pads_on_foreground_change(
+                        &exe_name,
+                        watched_live_game_pid.is_some(),
+                        &profiles,
+                        &mut slots,
+                        &mut vigem_bus,
+                        &mut hidhide,
+                        &mut slot_send_inputs,
+                        &mut reconnect_memory,
                         &mut last_system_notice,
                     );
                     let target_audio_pid = if audio_haptics_cfg.game_only_process_loopback {
@@ -2303,13 +2349,21 @@ fn run_supervisor_worker(
                     watched_live_game_pid = None;
                     active_game_pid = 0;
                     audio_engine.set_target_game_pid(0);
-                    if restore_pre_game_profiles(
+                    let restored = restore_pre_game_profiles(
                         &profiles,
                         &mut slots,
                         &mut standby_profile_idx,
                         &mut standby_pre_game_profile_idx,
                         &mut last_system_notice,
-                    ) {
+                    );
+                    let stopped_vp = auto_stop_virtual_pads_after_game_exit(
+                        &mut slots,
+                        &mut hidhide,
+                        &mut slot_send_inputs,
+                        &mut reconnect_memory,
+                        &mut last_system_notice,
+                    );
+                    if restored || stopped_vp {
                         commands_processed = true;
                     }
                 }
@@ -3132,6 +3186,121 @@ fn sync_running_virtual_pads(
     }
 }
 
+/// FIX #68: Auto-starts the virtual controller when a linked game with
+/// `auto_start_virtual_pad_with_game == true` opens, and stops it cleanly when that game exits.
+#[allow(clippy::too_many_arguments)]
+fn sync_auto_virtual_pads_on_foreground_change(
+    exe_name: &str,
+    linked_game_process_alive: bool,
+    profiles: &[ControllerProfile],
+    slots: &mut [ActiveSlot],
+    vigem_bus: &mut Option<VigemBusConnection>,
+    hidhide: &mut HidHideController,
+    slot_send_inputs: &mut [Win32SendInput; MAX_CONTROLLER_SLOTS],
+    reconnect_memory: &mut BTreeMap<String, ReconnectSlotState>,
+    last_system_notice: &mut String,
+) {
+    if let Some(match_idx) = profiles.iter().position(|p| p.matches_executable(exe_name)) {
+        let should_auto_start = profiles
+            .get(match_idx)
+            .is_some_and(|p| p.auto_start_virtual_pad_with_game);
+        if !should_auto_start {
+            return;
+        }
+        if slots.is_empty() {
+            *last_system_notice = format!(
+                "Auto-switched to '{}' ({exe_name}) - Virtual pad auto-start armed",
+                profiles[match_idx].name
+            );
+            return;
+        }
+        for s in slots.iter_mut() {
+            let prof = profiles.get(s.profile_idx).cloned().unwrap_or_default();
+            if !prof.auto_start_virtual_pad_with_game || s.virtual_pad.is_some() {
+                continue;
+            }
+            if vigem_bus.is_none() {
+                *vigem_bus = VigemBusConnection::connect().ok();
+            }
+            if let Some(bus) = vigem_bus.as_ref() {
+                if prof.auto_cloak_hidhide && !s.device_path.is_empty() {
+                    let _ = hidhide.cloak_hid_path(&s.device_path);
+                }
+                let inbox = Arc::clone(&s.feedback_inbox);
+                if let Ok(vp) = bus.plugin_target(
+                    prof.output_target,
+                    Some(move |ev: GameFeedbackEvent| {
+                        if let Ok(mut slot_box) = inbox.lock() {
+                            *slot_box = Some(ev);
+                        }
+                    }),
+                ) {
+                    s.virtual_pad = Some(vp);
+                    s.auto_started_virtual_pad_for_game = true;
+                    reconnect_memory.insert(
+                        s.id_key.clone(),
+                        ReconnectSlotState {
+                            profile_idx: s.profile_idx,
+                            virtual_pad_active: true,
+                        },
+                    );
+                    s.status_message =
+                        format!("Auto-started virtual pad for '{}' ({exe_name})", prof.name);
+                    *last_system_notice = s.status_message.clone();
+                }
+            }
+        }
+    } else if !linked_game_process_alive {
+        let _ = auto_stop_virtual_pads_after_game_exit(
+            slots,
+            hidhide,
+            slot_send_inputs,
+            reconnect_memory,
+            last_system_notice,
+        );
+    }
+}
+
+fn auto_stop_virtual_pads_after_game_exit(
+    slots: &mut [ActiveSlot],
+    hidhide: &mut HidHideController,
+    slot_send_inputs: &mut [Win32SendInput; MAX_CONTROLLER_SLOTS],
+    reconnect_memory: &mut BTreeMap<String, ReconnectSlotState>,
+    last_system_notice: &mut String,
+) -> bool {
+    let mut stopped_any = false;
+    for s in slots.iter_mut() {
+        if !s.auto_started_virtual_pad_for_game {
+            continue;
+        }
+        s.auto_started_virtual_pad_for_game = false;
+        if let Some(mut vp) = s.virtual_pad.take() {
+            vp.unplug();
+        }
+        if !s.device_path.is_empty() {
+            let _ = hidhide.uncloak_hid_path(&s.device_path);
+        }
+        if let Some(si) = slot_send_inputs.get_mut(s.slot_index) {
+            si.release_all();
+        }
+        s.reset_physical_outputs();
+        reconnect_memory.insert(
+            s.id_key.clone(),
+            ReconnectSlotState {
+                profile_idx: s.profile_idx,
+                virtual_pad_active: false,
+            },
+        );
+        s.status_message = "Auto-stopped virtual controller (linked game closed)".to_string();
+        stopped_any = true;
+    }
+    if stopped_any {
+        *last_system_notice =
+            "Linked game closed - auto-stopped virtual controller".to_string();
+    }
+    stopped_any
+}
+
 #[allow(clippy::too_many_arguments)]
 fn discover_and_promote_slots(
     api: &HidApi,
@@ -3836,6 +4005,58 @@ mod tests {
         assert!((snap2.audio_haptics.bass_gain - 2.25).abs() < 0.01);
         assert!(!snap2.audio_haptics.game_only_process_loopback);
         sup2.shutdown();
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn auto_start_virtual_pad_with_linked_game_keeps_alive_on_alt_tab_and_stops_on_exit() {
+        let tmp_dir = std::env::temp_dir().join("auraforge_fix68_auto_vpad_test");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut profiles = crate::profiles::build_builtin_v3_profiles();
+        profiles[1].linked_executables = vec!["eldenring.exe".to_string()];
+        profiles[1].auto_start_virtual_pad_with_game = true;
+
+        let mut slot = make_test_slot(0, "02:00:00:00:00:68");
+        slot.auto_started_virtual_pad_for_game = true;
+        let mut slots = vec![slot];
+        let mut hidhide = HidHideController::new(tmp_dir.join("hidhide_state.json"));
+        let mut send_inputs: [Win32SendInput; MAX_CONTROLLER_SLOTS] =
+            std::array::from_fn(|_| Win32SendInput::new());
+        let mut reconnect_mem: BTreeMap<String, ReconnectSlotState> = BTreeMap::new();
+        let mut notice = String::new();
+        let mut vigem_none: Option<VigemBusConnection> = None;
+
+        // 1. Alt-Tab to browser while game process is STILL alive -> must NOT stop game virtual pad
+        sync_auto_virtual_pads_on_foreground_change(
+            "chrome.exe",
+            true,
+            &profiles,
+            &mut slots,
+            &mut vigem_none,
+            &mut hidhide,
+            &mut send_inputs,
+            &mut reconnect_mem,
+            &mut notice,
+        );
+        assert!(slots[0].auto_started_virtual_pad_for_game);
+
+        // 2. Game process closes -> auto-stops virtual pad and resets latch
+        sync_auto_virtual_pads_on_foreground_change(
+            "explorer.exe",
+            false,
+            &profiles,
+            &mut slots,
+            &mut vigem_none,
+            &mut hidhide,
+            &mut send_inputs,
+            &mut reconnect_mem,
+            &mut notice,
+        );
+        assert!(!slots[0].auto_started_virtual_pad_for_game);
+        assert!(notice.contains("auto-stopped virtual controller"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

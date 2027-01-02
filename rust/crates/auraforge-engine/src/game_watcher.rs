@@ -108,6 +108,13 @@ extern "system" {
     ) -> Hwnd;
     fn DestroyWindow(h_wnd: Hwnd) -> i32;
     fn DefWindowProcW(h_wnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn EnumWindows(
+        lp_enum_func: Option<unsafe extern "system" fn(hwnd: Hwnd, l_param: isize) -> i32>,
+        l_param: isize,
+    ) -> i32;
+    fn IsWindowVisible(h_wnd: Hwnd) -> i32;
+    fn GetWindowTextLengthW(h_wnd: Hwnd) -> i32;
+    fn GetWindowTextW(h_wnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -208,6 +215,97 @@ fn resolve_window_process(hwnd: Hwnd) -> Option<ForegroundAppEvent> {
 pub fn inspect_current_foreground_window() -> Option<ForegroundAppEvent> {
     let hwnd = unsafe { GetForegroundWindow() };
     resolve_window_process(hwnd)
+}
+
+/// FIX #67: Visible running desktop application/game candidate for 1-click `.exe` linking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningAppCandidate {
+    pub exe_name: String,
+    pub window_title: String,
+    pub pid: u32,
+}
+
+fn is_shell_noise_executable(exe_name: &str) -> bool {
+    matches!(
+        exe_name.trim().to_ascii_lowercase().as_str(),
+        ""
+            | "explorer.exe"
+            | "applicationframehost.exe"
+            | "textinputhost.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "systemsettings.exe"
+            | "lockapp.exe"
+            | "auraforge-app.exe"
+            | "auraforge-cli.exe"
+    )
+}
+
+unsafe extern "system" fn collect_visible_apps_proc(hwnd: Hwnd, l_param: isize) -> i32 {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let title_len = GetWindowTextLengthW(hwnd);
+    if title_len <= 0 {
+        return 1;
+    }
+    let mut title_buf = [0u16; 256];
+    let copied = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+    if copied <= 0 {
+        return 1;
+    }
+    let raw_title = String::from_utf16_lossy(&title_buf[..(copied as usize)]);
+    let clean_title = raw_title.trim();
+    if clean_title.is_empty() || clean_title.eq_ignore_ascii_case("Program Manager") {
+        return 1;
+    }
+    let Some(ev) = resolve_window_process(hwnd) else {
+        return 1;
+    };
+    if is_shell_noise_executable(&ev.exe_name) {
+        return 1;
+    }
+    let short_title: String = if clean_title.chars().count() > 34 {
+        let mut s: String = clean_title.chars().take(31).collect();
+        s.push_str("...");
+        s
+    } else {
+        clean_title.to_string()
+    };
+
+    let out = &mut *(l_param as *mut Vec<RunningAppCandidate>);
+    out.push(RunningAppCandidate {
+        exe_name: ev.exe_name,
+        window_title: short_title,
+        pid: ev.pid,
+    });
+    1
+}
+
+/// FIX #67: Returns visible running desktop applications/games (deduplicated & sorted by `.exe`,
+/// containing zero full filesystem paths).
+pub fn list_running_windowed_apps() -> Vec<RunningAppCandidate> {
+    let mut raw: Vec<RunningAppCandidate> = Vec::new();
+    let ptr = (&mut raw as *mut Vec<RunningAppCandidate>) as isize;
+    unsafe {
+        let _ = EnumWindows(Some(collect_visible_apps_proc), ptr);
+    }
+    raw.sort_by(|a, b| {
+        a.exe_name
+            .to_ascii_lowercase()
+            .cmp(&b.exe_name.to_ascii_lowercase())
+    });
+    let mut deduped: Vec<RunningAppCandidate> = Vec::with_capacity(raw.len());
+    for item in raw {
+        if !deduped
+            .iter()
+            .any(|existing| existing.exe_name.eq_ignore_ascii_case(&item.exe_name))
+        {
+            deduped.push(item);
+        }
+    }
+    deduped
 }
 
 unsafe extern "system" fn device_notify_wnd_proc(
@@ -441,5 +539,23 @@ mod tests {
         let mut watcher = ForegroundGameWatcher::start_with_device_change(|_ev| {}, || {});
         assert_ne!(watcher.worker_tid, 0);
         watcher.stop();
+    }
+
+    #[test]
+    fn running_windowed_apps_list_is_deduplicated_sorted_and_excludes_shell_noise() {
+        assert!(is_shell_noise_executable("explorer.exe"));
+        assert!(is_shell_noise_executable("AURAForge-App.exe"));
+        assert!(!is_shell_noise_executable("eldenring.exe"));
+
+        let apps = list_running_windowed_apps();
+        for pair in apps.windows(2) {
+            let a = pair[0].exe_name.to_ascii_lowercase();
+            let b = pair[1].exe_name.to_ascii_lowercase();
+            assert!(a < b, "Running apps must be strictly sorted and deduplicated: {a} vs {b}");
+        }
+        for app in &apps {
+            assert!(!app.exe_name.contains('\\') && !app.exe_name.contains('/'));
+            assert!(!is_shell_noise_executable(&app.exe_name));
+        }
     }
 }

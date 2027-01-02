@@ -33,7 +33,10 @@ use winit::window::{Window, WindowId};
 use crate::battery_alerts::{
     format_tray_tooltip, send_windows_low_battery_notification, BatteryAlertMonitor,
 };
-use crate::gui::{open_modal_profile_import_dialog, render_workspace_ui, AppUiState};
+use crate::gui::{
+    open_modal_profile_export_dialog, open_modal_profile_import_dialog, render_workspace_ui,
+    AppUiState,
+};
 use crate::icon::{build_tray_icon, build_winit_window_icon};
 use crate::theme::{apply_unslop_style, build_palette, install_fonts, Palette, UiThemeConfig};
 
@@ -564,6 +567,22 @@ impl GuiWindowHost {
             }
             self.window.focus_window();
             self.window.request_redraw();
+        }
+
+        if let Some(export_idx) = ui_state.pending_profile_export_idx.take() {
+            if let Some(prof) = snap.profiles.get(export_idx) {
+                let default_file =
+                    auraforge_engine::profiles::sanitize_profile_filename(&prof.name);
+                let hwnd = extract_win32_hwnd(&self.window);
+                if let Some(chosen) = open_modal_profile_export_dialog(hwnd, &default_file) {
+                    supervisor.send_command(EngineCommand::ExportProfileToPath {
+                        profile_idx: export_idx,
+                        path: chosen,
+                    });
+                }
+                self.window.focus_window();
+                self.window.request_redraw();
+            }
         }
 
         close_to_tray_clicked

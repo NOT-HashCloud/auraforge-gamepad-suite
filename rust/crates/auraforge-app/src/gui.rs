@@ -83,6 +83,10 @@ pub struct AppUiState {
     pub last_support_report_status: Option<String>,
     pub last_battery_test_status: Option<String>,
     pub settings_preview_standby: bool,
+    pub pending_profile_export_idx: Option<usize>,
+    pub running_apps_cache: Vec<auraforge_engine::game_watcher::RunningAppCandidate>,
+    pub running_apps_loaded_once: bool,
+    pub selected_running_exe: String,
     pub nickname_drafts: std::collections::BTreeMap<String, String>,
 }
 
@@ -106,6 +110,10 @@ impl Default for AppUiState {
             last_support_report_status: None,
             last_battery_test_status: None,
             settings_preview_standby: false,
+            pending_profile_export_idx: None,
+            running_apps_cache: Vec::new(),
+            running_apps_loaded_once: false,
+            selected_running_exe: String::new(),
             nickname_drafts: std::collections::BTreeMap::new(),
         }
     }
@@ -1916,6 +1924,9 @@ fn render_settings_tab(
                 if ui.button("Import DSX / JSON (.json)").clicked() {
                     pending_import_xml = Some(false);
                 }
+                if ui.button("Export Profile (.json)").clicked() {
+                    state.pending_profile_export_idx = Some(prof_idx);
+                }
                 if snap.profiles.len() > 1
                     && danger_button(ui, pal, "Delete Active Profile").clicked()
                 {
@@ -1937,6 +1948,17 @@ fn render_settings_tab(
                     )
                     .wrap(),
                 );
+                if !state.running_apps_loaded_once {
+                    state.running_apps_cache =
+                        auraforge_engine::game_watcher::list_running_windowed_apps();
+                    if state.selected_running_exe.is_empty() {
+                        if let Some(first) = state.running_apps_cache.first() {
+                            state.selected_running_exe = first.exe_name.clone();
+                        }
+                    }
+                    state.running_apps_loaded_once = true;
+                }
+
                 ui.horizontal(|ui| {
                     let exe_w = (ui.available_width() - 98.0 * scale).max(75.0);
                     ui.add_sized(
@@ -1953,6 +1975,68 @@ fn render_settings_tab(
                         {
                             prof.linked_executables.push(clean);
                             state.linked_exe_draft.clear();
+                            dirty = true;
+                        }
+                    }
+                });
+
+                // FIX #67: Pick a game/app directly from running Windows apps (aligned with Link .exe above).
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Pick from Running Apps")
+                            .size(11.5)
+                            .color(pal.text_secondary),
+                    );
+                    if ui.small_button("Refresh List").clicked() {
+                        state.running_apps_cache =
+                            auraforge_engine::game_watcher::list_running_windowed_apps();
+                        if !state
+                            .running_apps_cache
+                            .iter()
+                            .any(|a| a.exe_name.eq_ignore_ascii_case(&state.selected_running_exe))
+                        {
+                            state.selected_running_exe = state
+                                .running_apps_cache
+                                .first()
+                                .map(|a| a.exe_name.clone())
+                                .unwrap_or_default();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let combo_w = (ui.available_width() - 108.0 * scale).max(75.0);
+                    let preview_txt: String = if state.selected_running_exe.is_empty() {
+                        "(No open apps)".to_string()
+                    } else if state.selected_running_exe.chars().count() > 22 {
+                        let mut s: String = state.selected_running_exe.chars().take(19).collect();
+                        s.push_str("...");
+                        s
+                    } else {
+                        state.selected_running_exe.clone()
+                    };
+                    egui::ComboBox::from_id_salt("running_apps_exe_picker")
+                        .width(combo_w)
+                        .selected_text(preview_txt)
+                        .show_ui(ui, |ui| {
+                            for app in &state.running_apps_cache {
+                                let label = format!("{}  ({})", app.exe_name, app.window_title);
+                                ui.selectable_value(
+                                    &mut state.selected_running_exe,
+                                    app.exe_name.clone(),
+                                    label,
+                                );
+                            }
+                        });
+                    if ui.button("Link App").clicked() {
+                        let chosen = state.selected_running_exe.trim().to_string();
+                        if !chosen.is_empty()
+                            && !prof
+                                .linked_executables
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(&chosen))
+                        {
+                            prof.linked_executables.push(chosen);
                             dirty = true;
                         }
                     }
@@ -1984,9 +2068,17 @@ fn render_settings_tab(
                     });
                 }
 
-                // FIX #34, #53 & #59: Stack switches & `labeled_slider` vertically inside half-width card.
+                // FIX #34, #53, #59 & #68: Stack switches & `labeled_slider` vertically inside half-width card.
                 ui.add_space(10.0);
                 ui.separator();
+                if labeled_switch(
+                    ui,
+                    pal,
+                    "Start Virtual Pad with Game",
+                    &mut prof.auto_start_virtual_pad_with_game,
+                ) {
+                    dirty = true;
+                }
                 if labeled_switch(
                     ui,
                     pal,
@@ -2535,6 +2627,7 @@ struct OpenFileNameW {
 #[link(name = "comdlg32")]
 extern "system" {
     fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
 }
 
 #[link(name = "ole32")]
@@ -2580,6 +2673,58 @@ pub fn open_modal_profile_import_dialog(owner_hwnd: *mut c_void, xml_mode: bool)
 
     let picked = unsafe { GetOpenFileNameW(&mut ofn) };
     let result = if picked != 0 {
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        (end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+    } else {
+        None
+    };
+
+    if hr == 0 || hr == 1 {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
+}
+
+/// FIX #66: Opens an HWND-owned modal Win32 Save As dialog to export one shareable profile `.json`.
+pub fn open_modal_profile_export_dialog(
+    owner_hwnd: *mut c_void,
+    default_filename: &str,
+) -> Option<PathBuf> {
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+    let filter_w: Vec<u16> = "AURAForge Shareable Profile (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title_w: Vec<u16> = "Export Active Profile (.json)\0".encode_utf16().collect();
+    let def_ext_w: Vec<u16> = "json\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 1024];
+    for (idx, code) in default_filename.encode_utf16().take(512).enumerate() {
+        file_buf[idx] = code;
+    }
+
+    let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
+    ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = owner_hwnd;
+    ofn.lpstr_filter = filter_w.as_ptr();
+    ofn.n_filter_index = 1;
+    ofn.lpstr_file = file_buf.as_mut_ptr();
+    ofn.n_max_file = file_buf.len() as u32;
+    ofn.lpstr_title = title_w.as_ptr();
+    ofn.lpstr_def_ext = def_ext_w.as_ptr();
+    ofn.flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+
+    let saved = unsafe { GetSaveFileNameW(&mut ofn) };
+    let result = if saved != 0 {
         let end = file_buf
             .iter()
             .position(|&c| c == 0)
