@@ -301,6 +301,13 @@ pub enum EngineCommand {
         out_dir: PathBuf,
     },
     StepHardwareStickCalibration { slot: usize, action: StickCalibCommand },
+    TriggerGyro360TestSpin {
+        counts: f64,
+        delay_ms: u64,
+        duration_ms: u64,
+    },
+    CancelGyro360TestSpin,
+    InternalGyro360SpinNotice(String),
     InternalMicLevelSampled(MicLevelReading),
     InternalMicMuteResult(Result<bool, String>),
     InternalAudioDoctorUpdated {
@@ -1714,6 +1721,7 @@ fn run_supervisor_worker(
     let mut foreground_pid: u32 = 0;
     let mut before_repair_baselines = load_before_repair_baselines(&appdata_dir);
     let mut last_exported_qc_html: Option<String> = None;
+    let mut gyro_spin_cancel: Option<Arc<AtomicBool>> = None;
 
     let dsx_port = dsx_server.as_ref().map(|s| s.port()).unwrap_or(0);
     let dsx_timeout = dsx_server
@@ -2334,6 +2342,78 @@ fn run_supervisor_worker(
                     if let Some(s) = slots.iter_mut().find(|s| s.slot_index == slot) {
                         handle_stick_calibration_step(s, action);
                     }
+                }
+                EngineCommand::TriggerGyro360TestSpin {
+                    counts,
+                    delay_ms,
+                    duration_ms,
+                } => {
+                    if let Some(prev) = gyro_spin_cancel.take() {
+                        prev.store(true, Ordering::SeqCst);
+                    }
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    gyro_spin_cancel = Some(Arc::clone(&cancel_flag));
+                    let tx_spin = cmd_tx.clone();
+                    let run_spin = Arc::clone(&running);
+                    let clamped_counts = counts.clamp(
+                        crate::profiles::GYRO_COUNTS_MIN,
+                        crate::profiles::GYRO_COUNTS_MAX,
+                    );
+                    last_system_notice = format!(
+                        "Gyro 360 test spin armed ({:.0} counts in {:.1}s) - click into your game window",
+                        clamped_counts,
+                        (delay_ms as f64) / 1000.0
+                    );
+                    let _ = thread::Builder::new()
+                        .name("auraforge-gyro-360-spin".to_string())
+                        .spawn(move || {
+                            let mut waited = 0u64;
+                            while waited < delay_ms {
+                                if cancel_flag.load(Ordering::Relaxed)
+                                    || !run_spin.load(Ordering::Relaxed)
+                                {
+                                    return;
+                                }
+                                let slice = (delay_ms - waited).min(25);
+                                thread::sleep(Duration::from_millis(slice));
+                                waited += slice;
+                            }
+                            if cancel_flag.load(Ordering::Relaxed)
+                                || !run_spin.load(Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            let step_count = (duration_ms / 10).clamp(10, 120) as usize;
+                            let steps = crate::profiles::plan_gyro_360_spin_steps(
+                                clamped_counts,
+                                step_count,
+                            );
+                            let mut si = Win32SendInput::new();
+                            for dx in steps {
+                                if cancel_flag.load(Ordering::Relaxed)
+                                    || !run_spin.load(Ordering::Relaxed)
+                                {
+                                    return;
+                                }
+                                if dx != 0 {
+                                    let _ = si.move_relative_float(dx as f64, 0.0);
+                                }
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            let _ = tx_spin.send(EngineCommand::InternalGyro360SpinNotice(format!(
+                                "Completed 360 test spin ({:.0} counts) - nudge or set Observed Turn if camera over/undershot",
+                                clamped_counts
+                            )));
+                        });
+                }
+                EngineCommand::CancelGyro360TestSpin => {
+                    if let Some(flag) = gyro_spin_cancel.take() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    last_system_notice = "Cancelled Gyro 360 test spin".to_string();
+                }
+                EngineCommand::InternalGyro360SpinNotice(msg) => {
+                    last_system_notice = msg;
                 }
             }
         }

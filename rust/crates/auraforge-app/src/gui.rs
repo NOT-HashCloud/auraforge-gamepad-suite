@@ -87,6 +87,12 @@ pub struct AppUiState {
     pub running_apps_cache: Vec<auraforge_engine::game_watcher::RunningAppCandidate>,
     pub running_apps_loaded_once: bool,
     pub selected_running_exe: String,
+    pub gyro_360_countdown_until: Option<std::time::Instant>,
+    pub gyro_360_observed_deg: f64,
+    pub gyro_calc_preset: auraforge_engine::profiles::GyroGamePreset,
+    pub gyro_calc_game_sens: f64,
+    pub gyro_calc_cm_per_360: f64,
+    pub gyro_calc_dpi: f64,
     pub nickname_drafts: std::collections::BTreeMap<String, String>,
 }
 
@@ -114,6 +120,12 @@ impl Default for AppUiState {
             running_apps_cache: Vec::new(),
             running_apps_loaded_once: false,
             selected_running_exe: String::new(),
+            gyro_360_countdown_until: None,
+            gyro_360_observed_deg: 360.0,
+            gyro_calc_preset: auraforge_engine::profiles::GyroGamePreset::Cs2ApexSource,
+            gyro_calc_game_sens: 2.0,
+            gyro_calc_cm_per_360: 30.0,
+            gyro_calc_dpi: 800.0,
             nickname_drafts: std::collections::BTreeMap::new(),
         }
     }
@@ -380,6 +392,7 @@ pub fn render_workspace_ui(
                                 active_slot,
                                 cur_prof_idx,
                                 supervisor,
+                                state,
                             );
                         }
                         WorkspaceTab::Remapper => {
@@ -680,6 +693,7 @@ fn render_sticks_gyro_tab(
     _slot: Option<&SlotSnapshot>,
     prof_idx: usize,
     supervisor: &auraforge_engine::EngineSupervisor,
+    state: &mut AppUiState,
 ) {
     let Some(base_prof) = snap.profiles.get(prof_idx) else {
         return;
@@ -837,6 +851,231 @@ fn render_sticks_gyro_tab(
                 dirty = true;
             }
         }
+    });
+
+    ui.add_space(14.0);
+
+    // FIX #69: Guided Gyro 360 Setup (live 3s delayed 360 spin + observed angle correction + game calculator).
+    show_card(ui, pal, |ui| {
+        use auraforge_engine::profiles::{
+            calibrate_counts_from_observed_turn, GyroGamePreset, GYRO_COUNTS_MAX, GYRO_COUNTS_MIN,
+        };
+        use std::time::{Duration, Instant};
+
+        section_header(
+            ui,
+            pal,
+            "Guided Gyro 360\u{00B0} Setup",
+            "Calibrate exact In-Game 360 Counts via a delayed 360\u{00B0} test spin or game sensitivity calculator.",
+        );
+
+        let phys_turn_deg = 360.0 / prof.gyro.natural_scale.max(0.1);
+        show_well(ui, pal, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Active 360 Counts: {:.0} px  \u{2022}  Natural Scale: {:.2}x RWS  \u{2022}  Physical Pad Turn for 360\u{00B0}: {:.1}\u{00B0}",
+                        prof.gyro.counts_per_360,
+                        prof.gyro.natural_scale,
+                        phys_turn_deg
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(pal.text_primary),
+                )
+                .wrap(),
+            );
+        });
+
+        ui.add_space(10.0);
+        ui.columns(2, |cols| {
+            let left_ui = &mut cols[0];
+            left_ui.add(
+                egui::Label::new(
+                    RichText::new("1. Live In-Game 360\u{00B0} Spin Test")
+                        .strong()
+                        .size(12.5)
+                        .color(pal.text_primary),
+                )
+                .wrap(),
+            );
+            left_ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Aim at a doorway or corner in-game, start the 3s timer, focus your game, and check where your camera stops.",
+                    )
+                    .size(11.5)
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            left_ui.add_space(6.0);
+
+            let active_rem = state.gyro_360_countdown_until.and_then(|deadline| {
+                let now = Instant::now();
+                (deadline > now).then(|| deadline.duration_since(now).as_secs_f32())
+            });
+            if active_rem.is_none() {
+                state.gyro_360_countdown_until = None;
+            }
+
+            if let Some(rem_sec) = active_rem {
+                let lbl = format!("Cancel Spin ({rem_sec:.1}s)");
+                if danger_button(left_ui, pal, &lbl).clicked() {
+                    state.gyro_360_countdown_until = None;
+                    supervisor.send_command(EngineCommand::CancelGyro360TestSpin);
+                }
+            } else if primary_button(left_ui, pal, "Fire 360\u{00B0} Test Spin (3s)").clicked() {
+                state.gyro_360_countdown_until =
+                    Some(Instant::now() + Duration::from_millis(3350));
+                supervisor.send_command(EngineCommand::TriggerGyro360TestSpin {
+                    counts: prof.gyro.counts_per_360,
+                    delay_ms: 3000,
+                    duration_ms: 350,
+                });
+            }
+
+            left_ui.add_space(8.0);
+            left_ui.add(
+                egui::Label::new(
+                    RichText::new("Quick Nudge After Test Spin")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            left_ui.horizontal_wrapped(|ui| {
+                for (lbl, mult) in [
+                    ("Undershot (+10%)", 1.10_f64),
+                    ("Short (+2%)", 1.02_f64),
+                    ("Past (-2%)", 0.98_f64),
+                    ("Overshot (-10%)", 0.90_f64),
+                ] {
+                    if ui.button(lbl).clicked() {
+                        prof.gyro.counts_per_360 = (prof.gyro.counts_per_360 * mult)
+                            .round()
+                            .clamp(GYRO_COUNTS_MIN, GYRO_COUNTS_MAX);
+                        dirty = true;
+                    }
+                }
+            });
+
+            left_ui.add_space(6.0);
+            let _ = labeled_slider(
+                left_ui,
+                pal,
+                "Observed Turn (deg)",
+                &mut state.gyro_360_observed_deg,
+                90.0..=720.0,
+            );
+            if left_ui.button("Apply Observed Turn").clicked() {
+                prof.gyro.counts_per_360 = calibrate_counts_from_observed_turn(
+                    prof.gyro.counts_per_360,
+                    state.gyro_360_observed_deg,
+                );
+                state.gyro_360_observed_deg = 360.0;
+                dirty = true;
+            }
+
+            let right_ui = &mut cols[1];
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new("2. Game Sensitivity Calculator")
+                        .strong()
+                        .size(12.5)
+                        .color(pal.text_primary),
+                )
+                .wrap(),
+            );
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Pick your game engine (or physical cm/360 + DPI) to compute exact 360\u{00B0} counts directly.",
+                    )
+                    .size(11.5)
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            right_ui.add_space(6.0);
+
+            let prev_preset = state.gyro_calc_preset;
+            let combo_w = (right_ui.available_width() - 8.0).max(110.0);
+            egui::ComboBox::from_id_salt("gyro_360_game_preset_picker")
+                .width(combo_w)
+                .selected_text(state.gyro_calc_preset.label())
+                .show_ui(right_ui, |ui| {
+                    for p in GyroGamePreset::ALL {
+                        ui.selectable_value(&mut state.gyro_calc_preset, p, p.label());
+                    }
+                });
+            if state.gyro_calc_preset != prev_preset {
+                if state.gyro_calc_preset == GyroGamePreset::CmPer360AtDpi {
+                    state.gyro_calc_cm_per_360 = state.gyro_calc_preset.default_sensitivity();
+                } else {
+                    state.gyro_calc_game_sens = state.gyro_calc_preset.default_sensitivity();
+                }
+            }
+
+            right_ui.add_space(6.0);
+            let raw_calc = if state.gyro_calc_preset == GyroGamePreset::CmPer360AtDpi {
+                let _ = labeled_slider(
+                    right_ui,
+                    pal,
+                    "Target cm / 360\u{00B0}",
+                    &mut state.gyro_calc_cm_per_360,
+                    10.0..=90.0,
+                );
+                let _ = labeled_slider(
+                    right_ui,
+                    pal,
+                    "Mouse Reference DPI",
+                    &mut state.gyro_calc_dpi,
+                    400.0..=6400.0,
+                );
+                state
+                    .gyro_calc_preset
+                    .compute_raw_counts_per_360(state.gyro_calc_cm_per_360, state.gyro_calc_dpi)
+            } else {
+                let range = state.gyro_calc_preset.sensitivity_range();
+                state.gyro_calc_game_sens =
+                    state.gyro_calc_game_sens.clamp(*range.start(), *range.end());
+                let _ = labeled_slider(
+                    right_ui,
+                    pal,
+                    "In-Game Mouse Sensitivity",
+                    &mut state.gyro_calc_game_sens,
+                    range,
+                );
+                state
+                    .gyro_calc_preset
+                    .compute_raw_counts_per_360(state.gyro_calc_game_sens, state.gyro_calc_dpi)
+            };
+
+            let clamped_calc = raw_calc.round().clamp(GYRO_COUNTS_MIN, GYRO_COUNTS_MAX);
+            right_ui.add_space(6.0);
+            let calc_note = if raw_calc > GYRO_COUNTS_MAX {
+                format!("Computed: {raw_calc:.0} px (clamped to {GYRO_COUNTS_MAX:.0}; raise game sens slightly)")
+            } else if raw_calc < GYRO_COUNTS_MIN {
+                format!("Computed: {raw_calc:.0} px (clamped to {GYRO_COUNTS_MIN:.0}; lower game sens slightly)")
+            } else {
+                format!("Computed 360 Counts: {clamped_calc:.0} px")
+            };
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new(calc_note)
+                        .monospace()
+                        .size(11.5)
+                        .color(pal.accent),
+                )
+                .wrap(),
+            );
+            right_ui.add_space(6.0);
+            if right_ui.button("Apply Calculated 360").clicked() {
+                prof.gyro.counts_per_360 = clamped_calc;
+                dirty = true;
+            }
+        });
     });
 
     if dirty {

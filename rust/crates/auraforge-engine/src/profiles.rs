@@ -252,6 +252,104 @@ impl Default for GyroConfig {
     }
 }
 
+pub const GYRO_COUNTS_MIN: f64 = 500.0;
+pub const GYRO_COUNTS_MAX: f64 = 16_000.0;
+
+/// FIX #69: Game engine yaw presets for calculating exact `counts_per_360` without trial-and-error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GyroGamePreset {
+    #[default]
+    Cs2ApexSource,
+    Valorant,
+    CodOverwatchRivals,
+    FortnitePercent,
+    RainbowSixSiege,
+    CmPer360AtDpi,
+}
+
+impl GyroGamePreset {
+    pub const ALL: [GyroGamePreset; 6] = [
+        Self::Cs2ApexSource,
+        Self::Valorant,
+        Self::CodOverwatchRivals,
+        Self::FortnitePercent,
+        Self::RainbowSixSiege,
+        Self::CmPer360AtDpi,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cs2ApexSource => "CS2 / Apex / Source",
+            Self::Valorant => "Valorant",
+            Self::CodOverwatchRivals => "CoD / OW2 / Rivals",
+            Self::FortnitePercent => "Fortnite (%)",
+            Self::RainbowSixSiege => "Rainbow Six Siege",
+            Self::CmPer360AtDpi => "cm/360 + Mouse DPI",
+        }
+    }
+
+    pub fn default_sensitivity(self) -> f64 {
+        match self {
+            Self::Cs2ApexSource => 2.0,
+            Self::Valorant => 0.5,
+            Self::CodOverwatchRivals => 6.0,
+            Self::FortnitePercent => 8.0,
+            Self::RainbowSixSiege => 10.0,
+            Self::CmPer360AtDpi => 30.0,
+        }
+    }
+
+    pub fn sensitivity_range(self) -> std::ops::RangeInclusive<f64> {
+        match self {
+            Self::Cs2ApexSource => 0.2..=8.0,
+            Self::Valorant => 0.1..=3.0,
+            Self::CodOverwatchRivals => 1.0..=30.0,
+            Self::FortnitePercent => 1.0..=35.0,
+            Self::RainbowSixSiege => 1.0..=50.0,
+            Self::CmPer360AtDpi => 10.0..=90.0,
+        }
+    }
+
+    pub fn compute_raw_counts_per_360(self, game_sens_or_cm: f64, dpi: f64) -> f64 {
+        match self {
+            Self::Cs2ApexSource => 360.0 / (0.022 * game_sens_or_cm.max(0.05)),
+            Self::Valorant => 360.0 / (0.07 * game_sens_or_cm.max(0.02)),
+            Self::CodOverwatchRivals => 360.0 / (0.0066 * game_sens_or_cm.max(0.1)),
+            Self::FortnitePercent => 360.0 / (0.05555 * game_sens_or_cm.max(0.2)),
+            Self::RainbowSixSiege => 360.0 / (0.00572 * game_sens_or_cm.max(0.2)),
+            Self::CmPer360AtDpi => (game_sens_or_cm.max(2.0) / 2.54) * dpi.max(100.0),
+        }
+    }
+
+    pub fn compute_clamped_counts_per_360(self, game_sens_or_cm: f64, dpi: f64) -> f64 {
+        self.compute_raw_counts_per_360(game_sens_or_cm, dpi)
+            .round()
+            .clamp(GYRO_COUNTS_MIN, GYRO_COUNTS_MAX)
+    }
+}
+
+/// FIX #69: Adjusts `counts_per_360` proportionally from how many degrees a test spin rotated in-game.
+pub fn calibrate_counts_from_observed_turn(current_counts: f64, observed_turn_deg: f64) -> f64 {
+    let cur = current_counts.clamp(GYRO_COUNTS_MIN, GYRO_COUNTS_MAX);
+    let deg = observed_turn_deg.clamp(30.0, 1440.0);
+    ((cur * (360.0 / deg)).round()).clamp(GYRO_COUNTS_MIN, GYRO_COUNTS_MAX)
+}
+
+/// FIX #69: Splits a 360-degree test spin into smooth integer sub-steps whose sum equals
+/// `total_counts.round() as i32` with zero cumulative rounding drift.
+pub fn plan_gyro_360_spin_steps(total_counts: f64, step_count: usize) -> Vec<i32> {
+    let target_total = total_counts.clamp(-64_000.0, 64_000.0).round() as i32;
+    let n = step_count.max(1);
+    let mut out = Vec::with_capacity(n);
+    let mut emitted: i32 = 0;
+    for i in 1..=n {
+        let cumulative = ((target_total as f64) * (i as f64) / (n as f64)).round() as i32;
+        out.push(cumulative - emitted);
+        emitted = cumulative;
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TouchpadMode {
     #[default]
@@ -1010,5 +1108,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gyro_360_guided_setup_math_and_smooth_spin_planner() {
+        // Undershot (270 deg instead of 360 deg) -> increases counts proportionally (3600 -> 4800)
+        assert_eq!(calibrate_counts_from_observed_turn(3_600.0, 270.0), 4_800.0);
+        // Overshot (450 deg instead of 360 deg) -> decreases counts proportionally (4500 -> 3600)
+        assert_eq!(calibrate_counts_from_observed_turn(4_500.0, 450.0), 3_600.0);
+        assert_eq!(calibrate_counts_from_observed_turn(3_770.0, 360.0), 3_770.0);
+
+        // Source/CS2 sensitivity 2.0 (m_yaw 0.022) -> 360 / 0.044 = 8181.8 -> 8182 counts
+        assert_eq!(
+            GyroGamePreset::Cs2ApexSource.compute_clamped_counts_per_360(2.0, 800.0),
+            8_182.0
+        );
+        // Valorant sensitivity 0.5 (yaw 0.07) -> 360 / 0.035 = 10285.7 -> 10286 counts
+        assert_eq!(
+            GyroGamePreset::Valorant.compute_clamped_counts_per_360(0.5, 800.0),
+            10_286.0
+        );
+        // Physical 25.4 cm/360 (10 inches) at 800 DPI -> exact 8000 counts
+        assert_eq!(
+            GyroGamePreset::CmPer360AtDpi.compute_clamped_counts_per_360(25.4, 800.0),
+            8_000.0
+        );
+
+        // Smooth spin step planner preserves exact integer sum across arbitrary counts & step counts
+        for (counts, steps_n) in [(3_770.0, 35usize), (8_182.0, 35), (15_999.0, 40), (500.0, 20)] {
+            let steps = plan_gyro_360_spin_steps(counts, steps_n);
+            assert_eq!(steps.len(), steps_n);
+            let sum: i32 = steps.iter().sum();
+            assert_eq!(sum, counts.round() as i32);
+            let min_s = *steps.iter().min().unwrap();
+            let max_s = *steps.iter().max().unwrap();
+            assert!(max_s - min_s <= 1, "Steps must be uniform within 1 px: {min_s}..={max_s}");
+        }
     }
 }
