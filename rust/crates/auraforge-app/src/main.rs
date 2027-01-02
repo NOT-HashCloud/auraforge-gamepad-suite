@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod battery_alerts;
 mod controller_view;
 mod gauges;
 mod gui;

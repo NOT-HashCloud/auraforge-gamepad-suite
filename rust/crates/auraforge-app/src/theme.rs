@@ -292,6 +292,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_low_battery_threshold() -> u8 {
+    20
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiThemeConfig {
     pub surface: SurfacePreset,
@@ -318,6 +322,10 @@ pub struct UiThemeConfig {
     pub show_mapped_badges: bool,
     #[serde(default = "default_true")]
     pub show_stick_deadzone_rings: bool,
+    #[serde(default = "default_true")]
+    pub low_battery_alerts_enabled: bool,
+    #[serde(default = "default_low_battery_threshold")]
+    pub low_battery_threshold_pct: u8,
 }
 
 impl Default for UiThemeConfig {
@@ -337,6 +345,8 @@ impl Default for UiThemeConfig {
             show_controller_hud_badges: true,
             show_mapped_badges: true,
             show_stick_deadzone_rings: true,
+            low_battery_alerts_enabled: true,
+            low_battery_threshold_pct: 20,
         }
     }
 }
@@ -748,5 +758,7 @@ mod tests {
         assert!(parsed.show_controller_hud_badges);
         assert!(parsed.show_mapped_badges);
         assert!(parsed.show_stick_deadzone_rings);
+        assert!(parsed.low_battery_alerts_enabled);
+        assert_eq!(parsed.low_battery_threshold_pct, 20);
     }
 }

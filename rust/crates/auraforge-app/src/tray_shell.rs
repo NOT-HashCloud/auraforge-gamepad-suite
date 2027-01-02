@@ -30,6 +30,9 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
+use crate::battery_alerts::{
+    format_tray_tooltip, send_windows_low_battery_notification, BatteryAlertMonitor,
+};
 use crate::gui::{open_modal_profile_import_dialog, render_workspace_ui, AppUiState};
 use crate::icon::{build_tray_icon, build_winit_window_icon};
 use crate::theme::{apply_unslop_style, build_palette, install_fonts, Palette, UiThemeConfig};
@@ -567,14 +570,48 @@ impl GuiWindowHost {
     }
 }
 
+const TRAY_BATTERY_POLL_MS: u64 = 2500;
+
 struct AuraForgeApp {
     supervisor: EngineSupervisor,
     theme_cfg: UiThemeConfig,
     ui_state: AppUiState,
     gui: Option<GuiWindowHost>,
-    _tray: Option<TrayIcon>,
+    tray: Option<TrayIcon>,
+    battery_monitor: BatteryAlertMonitor,
+    last_tray_tooltip: String,
+    last_tray_poll: Instant,
     start_minimized_to_tray: bool,
     last_frame: Instant,
+}
+
+impl AuraForgeApp {
+    // FIX #63: Keeps tray tooltip battery % live and fires <= 20% Windows alerts even in 0-VRAM tray mode.
+    fn sync_tray_and_battery_alerts(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_tray_poll) < Duration::from_millis(TRAY_BATTERY_POLL_MS) {
+            return;
+        }
+        self.last_tray_poll = now;
+        let snap = self.supervisor.snapshot();
+
+        let next_tip = format_tray_tooltip(&snap, self.theme_cfg.low_battery_threshold_pct);
+        if next_tip != self.last_tray_tooltip {
+            if let Some(tray) = self.tray.as_ref() {
+                let _ = tray.set_tooltip(Some(next_tip.as_str()));
+            }
+            self.last_tray_tooltip = next_tip;
+        }
+
+        let alerts = self.battery_monitor.evaluate(
+            &snap,
+            self.theme_cfg.low_battery_alerts_enabled,
+            self.theme_cfg.low_battery_threshold_pct,
+        );
+        for alert in alerts {
+            send_windows_low_battery_notification(&alert.controller_label, alert.battery_pct);
+        }
+    }
 }
 
 impl ApplicationHandler<TrayAction> for AuraForgeApp {
@@ -656,13 +693,17 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
                 // Drop HWND & DX12 Device/Surface completely -> 0 MB VRAM while gaming in tray
                 self.supervisor.set_ui_visible(false);
                 self.gui = None;
-                event_loop.set_control_flow(ControlFlow::Wait);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(TRAY_BATTERY_POLL_MS),
+                ));
             }
             WindowEvent::RedrawRequested => {
                 // FIX #33 & #54: Pause GPU redraws and 60 Hz UI snapshot clones while minimized.
                 if host.window.is_minimized() == Some(true) {
                     self.supervisor.set_ui_visible(false);
-                    event_loop.set_control_flow(ControlFlow::Wait);
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(TRAY_BATTERY_POLL_MS),
+                    ));
                     return;
                 }
                 self.supervisor.set_ui_visible(true);
@@ -672,7 +713,9 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
                 if close_tray {
                     self.supervisor.set_ui_visible(false);
                     self.gui = None;
-                    event_loop.set_control_flow(ControlFlow::Wait);
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(TRAY_BATTERY_POLL_MS),
+                    ));
                 } else {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(
                         self.last_frame + Duration::from_millis(16),
@@ -684,9 +727,13 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_tray_and_battery_alerts();
+
         if let Some(host) = self.gui.as_ref() {
             if host.window.is_minimized() == Some(true) {
-                event_loop.set_control_flow(ControlFlow::Wait);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(TRAY_BATTERY_POLL_MS),
+                ));
                 return;
             }
             let now = Instant::now();
@@ -697,7 +744,9 @@ impl ApplicationHandler<TrayAction> for AuraForgeApp {
                 self.last_frame + Duration::from_millis(16),
             ));
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(TRAY_BATTERY_POLL_MS),
+            ));
         }
     }
 }
@@ -715,7 +764,7 @@ pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
         .build()
         .map_err(|e| format!("EventLoop::build failed: {e}"))?;
     event_loop.set_control_flow(if start_tray {
-        ControlFlow::Wait
+        ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(TRAY_BATTERY_POLL_MS))
     } else {
         ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))
     });
@@ -769,7 +818,10 @@ pub fn run_tray_app(start_tray: bool) -> Result<(), String> {
         theme_cfg,
         ui_state: AppUiState::default(),
         gui: None,
-        _tray: tray,
+        tray,
+        battery_monitor: BatteryAlertMonitor::default(),
+        last_tray_tooltip: String::new(),
+        last_tray_poll: Instant::now() - Duration::from_secs(10),
         start_minimized_to_tray: start_tray,
         last_frame: Instant::now(),
     };

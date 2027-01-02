@@ -29,6 +29,7 @@ use crate::gauges::{
     draw_polling_jitter_scope, draw_stick_polar_radar, draw_stick_transfer_curve,
     draw_trigger_force_profile,
 };
+use crate::battery_alerts::{format_tray_tooltip, send_windows_low_battery_notification};
 use crate::support_report::{
     export_support_report_to_default_dir, get_support_reports_dir, open_folder_in_explorer,
 };
@@ -80,6 +81,7 @@ pub struct AppUiState {
     pub last_scroll_content_rect: egui::Rect,
     pub last_panel_max_x: f32,
     pub last_support_report_status: Option<String>,
+    pub last_battery_test_status: Option<String>,
     pub settings_preview_standby: bool,
     pub nickname_drafts: std::collections::BTreeMap<String, String>,
 }
@@ -102,6 +104,7 @@ impl Default for AppUiState {
             last_scroll_content_rect: egui::Rect::NOTHING,
             last_panel_max_x: 0.0,
             last_support_report_status: None,
+            last_battery_test_status: None,
             settings_preview_standby: false,
             nickname_drafts: std::collections::BTreeMap::new(),
         }
@@ -2380,6 +2383,77 @@ fn render_settings_tab(
             ) {
                 state.settings_preview_standby = false;
                 theme_changed = true;
+            }
+        });
+    });
+
+    ui.add_space(14.0);
+
+    // FIX #63: Low Battery Windows Notifications & Live System Tray Tooltip Battery Text.
+    show_card(ui, pal, |ui| {
+        section_header(
+            ui,
+            pal,
+            "Battery Alerts & System Tray Tooltip",
+            "Sends a non-blocking Windows notification at low battery and displays live battery % when hovering the tray icon.",
+        );
+        ui.columns(2, |cols| {
+            let left_ui = &mut cols[0];
+            if labeled_switch(
+                left_ui,
+                pal,
+                "Low-Battery Windows Alerts",
+                &mut theme_cfg.low_battery_alerts_enabled,
+            ) {
+                theme_changed = true;
+            }
+            left_ui.add_space(6.0);
+            let mut thresh_f = (theme_cfg.low_battery_threshold_pct.clamp(10, 30)) as f32;
+            if labeled_slider(left_ui, pal, "Alert Threshold (%)", &mut thresh_f, 10.0..=30.0) {
+                theme_cfg.low_battery_threshold_pct = thresh_f.round().clamp(10.0, 30.0) as u8;
+                theme_changed = true;
+            }
+
+            let right_ui = &mut cols[1];
+            let live_tip = format_tray_tooltip(snap, theme_cfg.low_battery_threshold_pct);
+            right_ui.add(
+                egui::Label::new(
+                    RichText::new("Live Tray Hover Text Preview")
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            right_ui.add_space(4.0);
+            show_well(right_ui, pal, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(live_tip.replace('\n', "  |  "))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.text_primary),
+                    )
+                    .wrap(),
+                );
+            });
+            right_ui.add_space(8.0);
+            if right_ui.button("Test Low-Battery Notification").clicked() {
+                let pct = theme_cfg.low_battery_threshold_pct.clamp(10, 30);
+                send_windows_low_battery_notification("DualSense (Test Preview)", pct);
+                state.last_battery_test_status = Some(format!(
+                    "Sent native Windows notification for {pct}% threshold."
+                ));
+            }
+            if let Some(msg) = &state.last_battery_test_status {
+                right_ui.add_space(4.0);
+                right_ui.add(
+                    egui::Label::new(
+                        RichText::new(msg)
+                            .size(11.5)
+                            .color(pal.text_secondary),
+                    )
+                    .wrap(),
+                );
             }
         });
     });
