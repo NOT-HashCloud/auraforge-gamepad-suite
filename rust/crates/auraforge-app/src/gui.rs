@@ -29,6 +29,9 @@ use crate::gauges::{
     draw_polling_jitter_scope, draw_stick_polar_radar, draw_stick_transfer_curve,
     draw_trigger_force_profile,
 };
+use crate::support_report::{
+    export_support_report_to_default_dir, get_support_reports_dir, open_folder_in_explorer,
+};
 use crate::theme::{
     contrast_ratio, show_card, show_well, well_frame, AccentChoice, Palette, SurfacePreset,
     UiThemeConfig,
@@ -75,6 +78,7 @@ pub struct AppUiState {
     pub second_nvs_confirm: bool,
     pub last_scroll_content_rect: egui::Rect,
     pub last_panel_max_x: f32,
+    pub last_support_report_status: Option<String>,
     pub nickname_drafts: std::collections::BTreeMap<String, String>,
 }
 
@@ -95,6 +99,7 @@ impl Default for AppUiState {
             second_nvs_confirm: false,
             last_scroll_content_rect: egui::Rect::NOTHING,
             last_panel_max_x: 0.0,
+            last_support_report_status: None,
             nickname_drafts: std::collections::BTreeMap::new(),
         }
     }
@@ -2154,6 +2159,50 @@ fn render_settings_tab(
                 });
             });
             ui.add_space(6.0);
+        }
+    });
+
+    ui.add_space(14.0);
+
+    // FIX #62: Privacy-safe Support Report exporter (drivers, controllers, audio & notices in one .txt).
+    show_card(ui, pal, |ui| {
+        section_header(
+            ui,
+            pal,
+            "Support Report (Privacy-Safe)",
+            "Export drivers, controllers, audio status & notices to one redacted .txt file (no usernames or full MACs).",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if primary_button(ui, pal, "Export Support Report (.txt)").clicked() {
+                match export_support_report_to_default_dir(snap, theme_cfg) {
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|f| f.to_str())
+                            .unwrap_or("AURAForge_Support.txt");
+                        state.last_support_report_status =
+                            Some(format!("Saved redacted report: {name}"));
+                    }
+                    Err(err) => {
+                        state.last_support_report_status = Some(format!("Export failed: {err}"));
+                    }
+                }
+            }
+            if ui.button("Open Support Folder").clicked() {
+                open_folder_in_explorer(&get_support_reports_dir());
+            }
+        });
+        if let Some(msg) = &state.last_support_report_status {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(msg)
+                        .monospace()
+                        .size(11.5)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
         }
     });
 
