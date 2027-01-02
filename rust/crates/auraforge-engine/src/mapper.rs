@@ -22,8 +22,8 @@ use auraforge_protocol::math::{
 use serde::{Deserialize, Serialize};
 
 use crate::profiles::{
-    BindingModifier, ControllerProfile, GyroAxisMix, GyroMode, MicButtonAction, PhysicalButton,
-    RemapTarget, TouchpadMode,
+    BindingModifier, ControllerProfile, GyroAxisMix, GyroMode, MacroEventAction, MacroPlayMode,
+    MicButtonAction, PhysicalButton, RemapTarget, TouchpadMode,
 };
 
 /// Normalized hardware-agnostic input frame fed into `ProfileMapper::process_frame`.
@@ -213,12 +213,18 @@ pub struct MappedFrameOutput {
 }
 
 /// Stateful per-controller mapping processor.
+#[derive(Debug, Clone, Copy)]
+struct MacroPlaybackState {
+    started_at_sec: f64,
+}
+
 #[derive(Debug, Default)]
 pub struct ProfileMapper {
     last_host_time_sec: Option<f64>,
     prev_pressed_mask: u32,
     toggle_latches: BTreeSet<PhysicalButton>,
     cycle_indices: BTreeMap<PhysicalButton, usize>,
+    macro_states: BTreeMap<PhysicalButton, MacroPlaybackState>,
     chord_suppressed_latch: BTreeSet<PhysicalButton>,
     // Flick Stick state
     flick_engaged: bool,
@@ -263,8 +269,8 @@ impl ProfileMapper {
             shape_trigger_norm(input.r2, profile.r2_deadzone, profile.trigger_sensitivity);
 
         let mut eff_input = *input;
-        let l2_remapped = profile.get_binding(PhysicalButton::L2).is_some();
-        let r2_remapped = profile.get_binding(PhysicalButton::R2).is_some();
+        let l2_remapped = profile.has_custom_mapping(PhysicalButton::L2);
+        let r2_remapped = profile.has_custom_mapping(PhysicalButton::R2);
         if l2_remapped {
             eff_input.set_pressed(PhysicalButton::L2, shaped_l2 > 0.35);
         }
@@ -359,19 +365,119 @@ impl ProfileMapper {
             }
         }
 
-        // 4. Resolve All 23 Physical Buttons + Modifiers (`Hold`, `Toggle`, `Turbo`, `Cycle`)
+        // 4. Resolve All 23 Physical Buttons + Modifiers (`Hold`, `Toggle`, `Turbo`, `Cycle`) & Multi-Track Macros (#70)
         let mut active_virtual_buttons = BTreeSet::new();
         let mut mouse_left_down = false;
         let mut mouse_right_down = false;
         let mut mouse_middle_down = false;
         let mut explicit_ratchet_button_held = false;
+        let mut macro_rumble_motor_u8: u8 = 0;
 
         for btn in PhysicalButton::ALL {
-            if suppressed_buttons.contains(&btn) {
+            let suppressed = suppressed_buttons.contains(&btn);
+            let phys_down = !suppressed && eff_input.is_pressed(btn);
+            let rising = !suppressed && is_rising(btn);
+
+            if let Some(macro_tl) = profile.get_macro(btn) {
+                if !macro_tl.events.is_empty() {
+                    let period_ms = macro_tl.cycle_period_ms() as u64;
+                    let active_ms: Option<u32> = match macro_tl.play_mode {
+                        MacroPlayMode::OnceOnPress => {
+                            if rising {
+                                self.macro_states.insert(
+                                    btn,
+                                    MacroPlaybackState {
+                                        started_at_sec: input.host_time_sec,
+                                    },
+                                );
+                            }
+                            if let Some(st) = self.macro_states.get(&btn).copied() {
+                                let elapsed = ((input.host_time_sec - st.started_at_sec).max(0.0)
+                                    * 1000.0) as u64;
+                                let span = macro_tl.total_duration_ms().max(10) as u64;
+                                if elapsed < span {
+                                    Some(elapsed as u32)
+                                } else {
+                                    self.macro_states.remove(&btn);
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        MacroPlayMode::LoopWhileHeld => {
+                            if phys_down {
+                                if rising || !self.macro_states.contains_key(&btn) {
+                                    self.macro_states.insert(
+                                        btn,
+                                        MacroPlaybackState {
+                                            started_at_sec: input.host_time_sec,
+                                        },
+                                    );
+                                }
+                                let st = self.macro_states[&btn];
+                                let elapsed = ((input.host_time_sec - st.started_at_sec).max(0.0)
+                                    * 1000.0) as u64;
+                                Some((elapsed % period_ms) as u32)
+                            } else {
+                                self.macro_states.remove(&btn);
+                                None
+                            }
+                        }
+                        MacroPlayMode::ToggleLoop => {
+                            if rising && self.macro_states.remove(&btn).is_none() {
+                                self.macro_states.insert(
+                                    btn,
+                                    MacroPlaybackState {
+                                        started_at_sec: input.host_time_sec,
+                                    },
+                                );
+                            }
+                            self.macro_states.get(&btn).map(|st| {
+                                let elapsed = ((input.host_time_sec - st.started_at_sec).max(0.0)
+                                    * 1000.0) as u64;
+                                (elapsed % period_ms) as u32
+                            })
+                        }
+                    };
+
+                    if let Some(cur_ms) = active_ms {
+                        for ev in &macro_tl.events {
+                            if cur_ms >= ev.start_ms && cur_ms < ev.end_ms() {
+                                match ev.action {
+                                    MacroEventAction::GamepadButton(tb) => {
+                                        active_virtual_buttons.insert(tb);
+                                    }
+                                    MacroEventAction::Keyboard(k) => {
+                                        desired_held_keys.insert(k);
+                                    }
+                                    MacroEventAction::MouseClick(MouseButton::Left) => {
+                                        mouse_left_down = true;
+                                    }
+                                    MacroEventAction::MouseClick(MouseButton::Right) => {
+                                        mouse_right_down = true;
+                                    }
+                                    MacroEventAction::MouseClick(MouseButton::Middle) => {
+                                        mouse_middle_down = true;
+                                    }
+                                    MacroEventAction::RumbleCue { strength_pct } => {
+                                        let m = ((strength_pct.clamp(10, 100) as u16 * 255) / 100)
+                                            as u8;
+                                        macro_rumble_motor_u8 = macro_rumble_motor_u8.max(m);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            } else {
+                self.macro_states.remove(&btn);
+            }
+
+            if suppressed {
                 continue;
             }
-            let phys_down = eff_input.is_pressed(btn);
-            let rising = is_rising(btn);
 
             let Some(binding) = profile.get_binding(btn) else {
                 // Default 1:1 Passthrough (analog triggers L2/R2 stay purely analog unless remapped)
@@ -449,6 +555,8 @@ impl ProfileMapper {
             } else {
                 0.0
             };
+        } else if active_virtual_buttons.contains(&PhysicalButton::L2) {
+            shaped_l2 = 1.0;
         }
         if r2_remapped {
             shaped_r2 = if active_virtual_buttons.contains(&PhysicalButton::R2) {
@@ -456,6 +564,8 @@ impl ProfileMapper {
             } else {
                 0.0
             };
+        } else if active_virtual_buttons.contains(&PhysicalButton::R2) {
+            shaped_r2 = 1.0;
         }
 
         self.prev_pressed_mask = eff_input.pressed_mask;
@@ -540,12 +650,16 @@ impl ProfileMapper {
             self.flick_remaining_rad = 0.0;
         }
 
-        // 7. Perceptual Trigger-to-Haptics Motor Pair
-        let trigger_haptic_motors = if profile.trigger_haptics_enabled {
+        // 7. Perceptual Trigger-to-Haptics Motor Pair (+ #70 Macro Track 3 Haptic Rumble Cues)
+        let base_haptic_motors = if profile.trigger_haptics_enabled {
             shape_perceptual_haptic_pair(shaped_l2, shaped_r2, profile.trigger_haptics_balance)
         } else {
             (0, 0)
         };
+        let trigger_haptic_motors = (
+            base_haptic_motors.0.max(macro_rumble_motor_u8),
+            base_haptic_motors.1.max(macro_rumble_motor_u8),
+        );
 
         // 8. Build Ready-to-Submit Virtual Xbox 360 & DS4_REPORT_EX Packets
         let x360_report = build_x360_from_virtual(
@@ -1036,5 +1150,73 @@ mod tests {
         let u = UnifiedPadInput::from_dualsense(&ds_frame, 1.0, Some(0.004));
         assert!(u.is_pressed(PhysicalButton::L2));
         assert!(u.is_pressed(PhysicalButton::R2));
+    }
+
+    #[test]
+    fn multi_track_macro_timeline_executes_parallel_tracks_and_loop_modes() {
+        use crate::profiles::{MacroTimeline, MacroTrackEvent};
+
+        let mut prof = ControllerProfile::default();
+        let mut tl = MacroTimeline::preset_quick_scope();
+        tl.events.push(MacroTrackEvent {
+            action: MacroEventAction::Keyboard(KeyTarget::Shift),
+            start_ms: 0,
+            duration_ms: 320,
+        });
+        prof.set_macro(PhysicalButton::EdgePaddleRight, Some(tl));
+
+        let mut mapper = ProfileMapper::new();
+
+        // 1. Tap EdgePaddleRight at t = 1.000s -> Track 1 L2 + Track 2 Shift start immediately
+        let mut f_press = blank_input(1.000);
+        f_press.set_pressed(PhysicalButton::EdgePaddleRight, true);
+        let o0 = mapper.process_frame(&f_press, &prof);
+        assert_eq!(o0.shaped_l2, 1.0);
+        assert_eq!(o0.shaped_r2, 0.0);
+        assert!(o0.desired_held_keys.contains(&KeyTarget::Shift));
+        assert_eq!(o0.trigger_haptic_motors.0, 0);
+
+        // 2. Release physical paddle at t = 1.180s (180 ms into OnceOnPress) -> L2 + R2 + Shift + 75% Rumble Cue overlap!
+        let o_mid = mapper.process_frame(&blank_input(1.180), &prof);
+        assert_eq!(o_mid.shaped_l2, 1.0);
+        assert_eq!(o_mid.shaped_r2, 1.0);
+        assert!(o_mid.desired_held_keys.contains(&KeyTarget::Shift));
+        assert!(o_mid.trigger_haptic_motors.0 >= 185);
+
+        // 3. After timeline finishes (t = 1.360s, 360 ms > 320 ms) -> all virtual outputs release cleanly
+        let o_end = mapper.process_frame(&blank_input(1.360), &prof);
+        assert_eq!(o_end.shaped_l2, 0.0);
+        assert_eq!(o_end.shaped_r2, 0.0);
+        assert!(o_end.desired_held_keys.is_empty());
+        assert_eq!(o_end.trigger_haptic_motors, (0, 0));
+
+        // 4. ToggleLoop mode: 1st press latches loop ON; 2nd press unlatches OFF
+        let mut toggle_tl = MacroTimeline {
+            name: "Toggle Loop Test".to_string(),
+            play_mode: MacroPlayMode::ToggleLoop,
+            loop_gap_ms: 50,
+            events: vec![MacroTrackEvent {
+                action: MacroEventAction::Keyboard(KeyTarget::E),
+                start_ms: 0,
+                duration_ms: 100,
+            }],
+        };
+        toggle_tl.loop_gap_ms = 50; // cycle_period_ms == 150 ms
+        prof.set_macro(PhysicalButton::EdgePaddleLeft, Some(toggle_tl));
+
+        let mut t1 = blank_input(2.000);
+        t1.set_pressed(PhysicalButton::EdgePaddleLeft, true);
+        assert!(mapper.process_frame(&t1, &prof).desired_held_keys.contains(&KeyTarget::E));
+        // Released at 2.160s (160 ms % 150 ms == 10 ms -> second loop iteration active!)
+        assert!(
+            mapper
+                .process_frame(&blank_input(2.160), &prof)
+                .desired_held_keys
+                .contains(&KeyTarget::E)
+        );
+        // Second press at 2.180s -> stops ToggleLoop immediately
+        let mut t2 = blank_input(2.180);
+        t2.set_pressed(PhysicalButton::EdgePaddleLeft, true);
+        assert!(mapper.process_frame(&t2, &prof).desired_held_keys.is_empty());
     }
 }

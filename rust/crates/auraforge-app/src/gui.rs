@@ -93,6 +93,9 @@ pub struct AppUiState {
     pub gyro_calc_game_sens: f64,
     pub gyro_calc_cm_per_360: f64,
     pub gyro_calc_dpi: f64,
+    pub macro_selected_event_idx: usize,
+    pub macro_add_catalog_idx: usize,
+    pub macro_preview_started_at: Option<std::time::Instant>,
     pub nickname_drafts: std::collections::BTreeMap<String, String>,
 }
 
@@ -126,6 +129,9 @@ impl Default for AppUiState {
             gyro_calc_game_sens: 2.0,
             gyro_calc_cm_per_360: 30.0,
             gyro_calc_dpi: 800.0,
+            macro_selected_event_idx: 0,
+            macro_add_catalog_idx: 6, // L2 Trigger by default
+            macro_preview_started_at: None,
             nickname_drafts: std::collections::BTreeMap::new(),
         }
     }
@@ -1118,15 +1124,27 @@ fn render_remapper_tab(
 
     show_card(ui, pal, |ui| {
         let cur_bind = prof.get_binding(state.selected_remap_btn).cloned();
+        let cur_macro = prof.get_macro(state.selected_remap_btn).cloned();
         let cur_desc = match &cur_bind {
-            None => "Default (1:1 Hardware Passthrough)".to_string(),
+            None => match &cur_macro {
+                Some(m) => format!(
+                    "Macro Timeline ({} blocks, {} ms, {})",
+                    m.events.len(),
+                    m.total_duration_ms(),
+                    m.play_mode.label()
+                ),
+                None => "Default (1:1 Hardware Passthrough)".to_string(),
+            },
             Some(b) => format!("{}  •  {}", human_target_label(&b.target), human_modifier_label(&b.modifier)),
         };
 
         ui.horizontal_top(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if cur_bind.is_some() && ui.button("Reset to 1:1 Default").clicked() {
+                if (cur_bind.is_some() || cur_macro.is_some())
+                    && ui.button("Reset to 1:1 Default").clicked()
+                {
                     prof.set_binding(state.selected_remap_btn, None);
+                    prof.set_macro(state.selected_remap_btn, None);
                     dirty = true;
                 }
                 let rem_w = ui.available_rect_before_wrap().width().max(160.0);
@@ -1240,6 +1258,498 @@ fn render_remapper_tab(
             }
             if let Some(rm) = to_clear {
                 prof.bindings.remove(&rm);
+                dirty = true;
+            }
+        }
+    });
+
+    ui.add_space(14.0);
+
+    // FIX #70: Multi-Track Macro Timeline Editor (3 parallel lanes: Gamepad, Key/Mouse, Haptic Cue).
+    show_card(ui, pal, |ui| {
+        use auraforge_engine::profiles::{
+            MacroEventAction, MacroPlayMode, MacroTimeline, MacroTrackEvent, MacroTrackKind,
+        };
+        use std::time::Instant;
+
+        let target_btn = state.selected_remap_btn;
+        section_header(
+            ui,
+            pal,
+            "Multi-Track Macro Timeline Editor",
+            "Layer parallel Gamepad, Keyboard/Mouse, and Haptic Rumble blocks on a millisecond timeline.",
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Target Control: {}", target_btn.id_str()))
+                    .strong()
+                    .size(13.0)
+                    .color(pal.text_primary),
+            );
+            if ui.button("New Macro").clicked() {
+                let starter = MacroTimeline {
+                    name: format!("{} Macro", target_btn.id_str()),
+                    play_mode: MacroPlayMode::OnceOnPress,
+                    loop_gap_ms: 80,
+                    events: vec![MacroTrackEvent {
+                        action: MacroEventAction::GamepadButton(target_btn),
+                        start_ms: 0,
+                        duration_ms: 120,
+                    }],
+                };
+                prof.set_macro(target_btn, Some(starter));
+                state.macro_selected_event_idx = 0;
+                dirty = true;
+            }
+            if ui.button("Quick-Scope").clicked() {
+                prof.set_macro(target_btn, Some(MacroTimeline::preset_quick_scope()));
+                state.macro_selected_event_idx = 0;
+                dirty = true;
+            }
+            if ui.button("Slide-Jump").clicked() {
+                prof.set_macro(target_btn, Some(MacroTimeline::preset_slide_jump()));
+                state.macro_selected_event_idx = 0;
+                dirty = true;
+            }
+            if prof.get_macro(target_btn).is_some() {
+                if ui.button("Preview Playhead").clicked() {
+                    state.macro_preview_started_at = Some(Instant::now());
+                }
+                if danger_button(ui, pal, "Clear Macro").clicked() {
+                    prof.set_macro(target_btn, None);
+                    state.macro_preview_started_at = None;
+                    dirty = true;
+                }
+            }
+        });
+
+        if let Some(existing_tl) = prof.get_macro(target_btn).cloned() {
+            let mut tl = existing_tl;
+            let mut tl_dirty = false;
+            if state.macro_selected_event_idx >= tl.events.len() {
+                state.macro_selected_event_idx = tl.events.len().saturating_sub(1);
+            }
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Playback Mode").size(12.0).color(pal.text_secondary));
+            if segmented_control(
+                ui,
+                pal,
+                &mut tl.play_mode,
+                &[
+                    ("Play Once", MacroPlayMode::OnceOnPress),
+                    ("Loop While Held", MacroPlayMode::LoopWhileHeld),
+                    ("Toggle Loop", MacroPlayMode::ToggleLoop),
+                ],
+            ) {
+                tl_dirty = true;
+            }
+
+            let total_ms = tl.total_duration_ms().max(100);
+            let cycle_ms = tl.cycle_period_ms().max(100);
+
+            // Optional animated desktop preview playhead (runs one full cycle or loops for 3s)
+            let preview_ms: Option<u32> = state.macro_preview_started_at.and_then(|t0| {
+                let elapsed = t0.elapsed().as_millis() as u64;
+                let limit = if tl.play_mode == MacroPlayMode::OnceOnPress {
+                    total_ms as u64
+                } else {
+                    (cycle_ms as u64 * 3).min(4500)
+                };
+                if elapsed <= limit {
+                    ui.ctx().request_repaint();
+                    Some((elapsed % (cycle_ms as u64)) as u32)
+                } else {
+                    None
+                }
+            });
+            if preview_ms.is_none() {
+                state.macro_preview_started_at = None;
+            }
+
+            // 3-Track Visual Timeline Canvas (`egui::Painter`, clamped strictly to available_width)
+            ui.add_space(8.0);
+            let canvas_w = ui.available_width().max(180.0);
+            let canvas_h = 132.0;
+            let (canvas_rect, canvas_resp) =
+                ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), egui::Sense::click());
+            let p = ui.painter_at(canvas_rect);
+            p.rect_filled(canvas_rect, CornerRadius::same(8), pal.sidebar);
+            p.rect_stroke(
+                canvas_rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, pal.hairline),
+                StrokeKind::Inside,
+            );
+
+            let label_col_w = (canvas_w * 0.20).clamp(68.0, 96.0);
+            let ruler_h = 22.0;
+            let lane_x0 = canvas_rect.min.x + label_col_w;
+            let lane_x1 = (canvas_rect.max.x - 10.0).max(lane_x0 + 40.0);
+            let lane_w = (lane_x1 - lane_x0).max(40.0);
+            let horizon_ms = (total_ms.max(cycle_ms) as f32 * 1.05).max(200.0);
+
+            // Millisecond ruler ticks across the top
+            p.line_segment(
+                [
+                    egui::Pos2::new(canvas_rect.min.x, canvas_rect.min.y + ruler_h),
+                    egui::Pos2::new(canvas_rect.max.x, canvas_rect.min.y + ruler_h),
+                ],
+                Stroke::new(1.0, pal.hairline),
+            );
+            p.text(
+                egui::Pos2::new(canvas_rect.min.x + 8.0, canvas_rect.min.y + 5.0),
+                egui::Align2::LEFT_TOP,
+                format!("{total_ms} ms"),
+                egui::FontId::monospace(10.5),
+                pal.text_secondary,
+            );
+            for tick_i in 0..=4 {
+                let frac = (tick_i as f32) / 4.0;
+                let tx = lane_x0 + frac * lane_w;
+                let t_ms = (frac * horizon_ms).round() as u32;
+                p.line_segment(
+                    [
+                        egui::Pos2::new(tx, canvas_rect.min.y + ruler_h - 4.0),
+                        egui::Pos2::new(tx, canvas_rect.max.y),
+                    ],
+                    Stroke::new(
+                        0.8,
+                        Color32::from_rgba_unmultiplied(
+                            pal.hairline.r(),
+                            pal.hairline.g(),
+                            pal.hairline.b(),
+                            130,
+                        ),
+                    ),
+                );
+                let align = if tick_i == 4 {
+                    egui::Align2::RIGHT_TOP
+                } else {
+                    egui::Align2::LEFT_TOP
+                };
+                p.text(
+                    egui::Pos2::new(tx + if tick_i == 4 { -2.0 } else { 2.0 }, canvas_rect.min.y + 5.0),
+                    align,
+                    format!("{t_ms}"),
+                    egui::FontId::monospace(9.5),
+                    pal.text_secondary,
+                );
+            }
+
+            let lane_h = (canvas_h - ruler_h - 6.0) / 3.0;
+            for (row_i, tk) in MacroTrackKind::ALL.iter().enumerate() {
+                let ly = canvas_rect.min.y + ruler_h + 2.0 + (row_i as f32) * lane_h;
+                if row_i > 0 {
+                    p.line_segment(
+                        [
+                            egui::Pos2::new(canvas_rect.min.x + 6.0, ly),
+                            egui::Pos2::new(canvas_rect.max.x - 6.0, ly),
+                        ],
+                        Stroke::new(0.8, pal.hairline),
+                    );
+                }
+                p.text(
+                    egui::Pos2::new(canvas_rect.min.x + 8.0, ly + lane_h * 0.5),
+                    egui::Align2::LEFT_CENTER,
+                    tk.label(),
+                    egui::FontId::proportional(11.0),
+                    pal.text_secondary,
+                );
+            }
+
+            // Draw timed blocks on their corresponding track & hit-test clicks
+            let mut clicked_block_idx: Option<usize> = None;
+            let click_pos = canvas_resp.clicked().then(|| canvas_resp.interact_pointer_pos()).flatten();
+
+            for (ev_idx, ev) in tl.events.iter().enumerate() {
+                let row_i = match ev.action.track() {
+                    MacroTrackKind::Gamepad => 0,
+                    MacroTrackKind::KeyboardMouse => 1,
+                    MacroTrackKind::HapticCue => 2,
+                };
+                let ly = canvas_rect.min.y + ruler_h + 2.0 + (row_i as f32) * lane_h;
+                let x0 = lane_x0 + ((ev.start_ms as f32) / horizon_ms).clamp(0.0, 0.98) * lane_w;
+                let x1 = lane_x0 + ((ev.end_ms() as f32) / horizon_ms).clamp(0.02, 1.0) * lane_w;
+                let block_rect = egui::Rect::from_min_max(
+                    egui::Pos2::new(x0, ly + 4.0),
+                    egui::Pos2::new(x1.max(x0 + 18.0).min(lane_x1), ly + lane_h - 4.0),
+                );
+
+                let is_sel = ev_idx == state.macro_selected_event_idx;
+                let is_live = preview_ms
+                    .is_some_and(|ms| ms >= ev.start_ms && ms < ev.end_ms());
+                let base_col = match ev.action.track() {
+                    MacroTrackKind::Gamepad => pal.accent,
+                    MacroTrackKind::KeyboardMouse => pal.pass,
+                    MacroTrackKind::HapticCue => pal.warn,
+                };
+                let fill_col = if is_live {
+                    base_col
+                } else {
+                    Color32::from_rgba_unmultiplied(
+                        base_col.r(),
+                        base_col.g(),
+                        base_col.b(),
+                        if pal.is_light { 58 } else { 78 },
+                    )
+                };
+                p.rect_filled(block_rect, CornerRadius::same(5), fill_col);
+                p.rect_stroke(
+                    block_rect,
+                    CornerRadius::same(5),
+                    Stroke::new(if is_sel { 2.0 } else { 1.0 }, if is_sel { pal.text_primary } else { base_col }),
+                    StrokeKind::Inside,
+                );
+                if block_rect.width() >= 28.0 {
+                    let lbl = ev.action.short_label();
+                    let max_chars = ((block_rect.width() / 6.5) as usize).max(3);
+                    let clipped: String = if lbl.chars().count() > max_chars {
+                        lbl.chars().take(max_chars).collect()
+                    } else {
+                        lbl
+                    };
+                    p.text(
+                        block_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        clipped,
+                        egui::FontId::proportional(10.0),
+                        if is_live { Color32::WHITE } else { pal.text_primary },
+                    );
+                }
+                if let Some(cp) = click_pos {
+                    if block_rect.contains(cp) {
+                        clicked_block_idx = Some(ev_idx);
+                    }
+                }
+            }
+            if let Some(chosen_i) = clicked_block_idx {
+                state.macro_selected_event_idx = chosen_i;
+            }
+
+            // Draw animated playhead line during preview
+            if let Some(ms) = preview_ms {
+                let px = lane_x0 + ((ms as f32) / horizon_ms).clamp(0.0, 1.0) * lane_w;
+                p.line_segment(
+                    [
+                        egui::Pos2::new(px, canvas_rect.min.y + ruler_h - 4.0),
+                        egui::Pos2::new(px, canvas_rect.max.y - 2.0),
+                    ],
+                    Stroke::new(2.0, pal.text_primary),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                // Left column: Add blocks to any track + Loop Gap
+                let left_ui = &mut cols[0];
+                left_ui.add(
+                    egui::Label::new(
+                        RichText::new("Add Block to Timeline")
+                            .strong()
+                            .size(12.0)
+                            .color(pal.text_primary),
+                    )
+                    .wrap(),
+                );
+                let catalog = MacroEventAction::catalog();
+                if state.macro_add_catalog_idx >= catalog.len() {
+                    state.macro_add_catalog_idx = 0;
+                }
+                let chosen_action = catalog[state.macro_add_catalog_idx];
+                let combo_w = (left_ui.available_width() - 8.0).max(95.0);
+                egui::ComboBox::from_id_salt("macro_add_action_catalog")
+                    .width(combo_w)
+                    .selected_text(format!(
+                        "[{}] {}",
+                        chosen_action.track().label(),
+                        chosen_action.short_label()
+                    ))
+                    .show_ui(left_ui, |ui| {
+                        for (idx, act) in catalog.iter().enumerate() {
+                            let row_lbl =
+                                format!("[{}] {}", act.track().label(), act.short_label());
+                            ui.selectable_value(&mut state.macro_add_catalog_idx, idx, row_lbl);
+                        }
+                    });
+                left_ui.add_space(4.0);
+                left_ui.horizontal_wrapped(|ui| {
+                    if ui.button("Append on Track").clicked() {
+                        let target_track = chosen_action.track();
+                        let next_start = tl
+                            .events
+                            .iter()
+                            .filter(|e| e.action.track() == target_track)
+                            .map(MacroTrackEvent::end_ms)
+                            .max()
+                            .unwrap_or(0);
+                        tl.events.push(MacroTrackEvent {
+                            action: chosen_action,
+                            start_ms: next_start.min(3000),
+                            duration_ms: 100,
+                        });
+                        state.macro_selected_event_idx = tl.events.len() - 1;
+                        tl_dirty = true;
+                    }
+                    if ui.button("Add at 0 ms").clicked() {
+                        tl.events.push(MacroTrackEvent {
+                            action: chosen_action,
+                            start_ms: 0,
+                            duration_ms: 120,
+                        });
+                        state.macro_selected_event_idx = tl.events.len() - 1;
+                        tl_dirty = true;
+                    }
+                });
+                if tl.play_mode != MacroPlayMode::OnceOnPress {
+                    left_ui.add_space(6.0);
+                    let mut gap_f = tl.loop_gap_ms as f64;
+                    if labeled_slider(left_ui, pal, "Loop Tail Gap (ms)", &mut gap_f, 0.0..=1000.0)
+                    {
+                        tl.loop_gap_ms = gap_f.round().clamp(0.0, 1000.0) as u32;
+                        tl_dirty = true;
+                    }
+                }
+
+                // Right column: Selected block timing & strength inspector
+                let right_ui = &mut cols[1];
+                right_ui.add(
+                    egui::Label::new(
+                        RichText::new("Selected Block Timing")
+                            .strong()
+                            .size(12.0)
+                            .color(pal.text_primary),
+                    )
+                    .wrap(),
+                );
+                if !tl.events.is_empty() {
+                    let sel_i = state.macro_selected_event_idx.min(tl.events.len() - 1);
+                    let sel_combo_w = (right_ui.available_width() - 8.0).max(95.0);
+                    let cur_blk = &tl.events[sel_i];
+                    egui::ComboBox::from_id_salt("macro_select_block_picker")
+                        .width(sel_combo_w)
+                        .selected_text(format!(
+                            "#{} {} ({}..{} ms)",
+                            sel_i + 1,
+                            cur_blk.action.short_label(),
+                            cur_blk.start_ms,
+                            cur_blk.end_ms()
+                        ))
+                        .show_ui(right_ui, |ui| {
+                            for (i, ev) in tl.events.iter().enumerate() {
+                                let lbl = format!(
+                                    "#{} [{}] {} ({}..{} ms)",
+                                    i + 1,
+                                    ev.action.track().label(),
+                                    ev.action.short_label(),
+                                    ev.start_ms,
+                                    ev.end_ms()
+                                );
+                                ui.selectable_value(&mut state.macro_selected_event_idx, i, lbl);
+                            }
+                        });
+
+                    let idx_mut = state.macro_selected_event_idx.min(tl.events.len() - 1);
+                    let mut start_f = tl.events[idx_mut].start_ms as f64;
+                    if labeled_slider(right_ui, pal, "Start Time (ms)", &mut start_f, 0.0..=3000.0)
+                    {
+                        tl.events[idx_mut].start_ms = start_f.round().clamp(0.0, 3000.0) as u32;
+                        tl_dirty = true;
+                    }
+                    let mut dur_f = tl.events[idx_mut].duration_ms as f64;
+                    if labeled_slider(right_ui, pal, "Hold Duration (ms)", &mut dur_f, 20.0..=1500.0)
+                    {
+                        tl.events[idx_mut].duration_ms = dur_f.round().clamp(20.0, 1500.0) as u32;
+                        tl_dirty = true;
+                    }
+                    if let MacroEventAction::RumbleCue { strength_pct } = tl.events[idx_mut].action
+                    {
+                        let mut str_f = strength_pct as f64;
+                        if labeled_slider(
+                            right_ui,
+                            pal,
+                            "Rumble Strength (%)",
+                            &mut str_f,
+                            10.0..=100.0,
+                        ) {
+                            let pct = str_f.round().clamp(10.0, 100.0) as u8;
+                            tl.events[idx_mut].action =
+                                MacroEventAction::RumbleCue { strength_pct: pct };
+                            tl_dirty = true;
+                        }
+                    }
+
+                    right_ui.add_space(4.0);
+                    right_ui.horizontal_wrapped(|ui| {
+                        if ui.button("Duplicate Block").clicked() {
+                            let mut copy = tl.events[idx_mut].clone();
+                            copy.start_ms = (copy.end_ms() + 20).min(3000);
+                            tl.events.push(copy);
+                            state.macro_selected_event_idx = tl.events.len() - 1;
+                            tl_dirty = true;
+                        }
+                        if tl.events.len() > 1 && danger_button(ui, pal, "Delete Block").clicked() {
+                            tl.events.remove(idx_mut);
+                            state.macro_selected_event_idx =
+                                state.macro_selected_event_idx.min(tl.events.len() - 1);
+                            tl_dirty = true;
+                        }
+                    });
+                }
+            });
+
+            if tl_dirty {
+                prof.set_macro(target_btn, Some(tl));
+                dirty = true;
+            }
+        } else {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "No macro timeline assigned to this control yet. Click 'New Macro', 'Quick-Scope', or 'Slide-Jump' above to build a 3-track timeline.",
+                    )
+                    .size(11.5)
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+        }
+
+        if !prof.macros.is_empty() {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(
+                RichText::new("Active Profile Macro Timelines")
+                    .size(12.0)
+                    .color(pal.text_secondary),
+            );
+            let mut rm_macro_key: Option<String> = None;
+            for (btn_key, m) in &prof.macros {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(btn_key).strong());
+                    ui.label("->");
+                    ui.label(format!(
+                        "{} ({} blocks, {} ms, {})",
+                        if m.name.is_empty() { "Macro" } else { &m.name },
+                        m.events.len(),
+                        m.total_duration_ms(),
+                        m.play_mode.label()
+                    ));
+                    if let Some(pb) = PhysicalButton::from_name(btn_key) {
+                        if ui.small_button("Edit").clicked() {
+                            state.selected_remap_btn = pb;
+                            state.macro_selected_event_idx = 0;
+                        }
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        rm_macro_key = Some(btn_key.clone());
+                    }
+                });
+            }
+            if let Some(k) = rm_macro_key {
+                prof.macros.remove(&k);
                 dirty = true;
             }
         }
@@ -3024,6 +3534,10 @@ mod tests {
                     target: RemapTarget::Keyboard(KeyTarget::Space),
                     modifier: BindingModifier::Hold,
                 }),
+            );
+            p0.set_macro(
+                PhysicalButton::EdgePaddleRight,
+                Some(auraforge_engine::profiles::MacroTimeline::preset_quick_scope()),
             );
         }
 

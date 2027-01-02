@@ -1039,7 +1039,8 @@ pub fn draw_dualsense_hero(
         .unwrap_or(0.0);
     let (l2_lbl, r2_lbl, l1_lbl, r1_lbl) = shoulder_labels(cfg.prompt_glyphs);
 
-    let is_mapped = |btn: PhysicalButton| cfg.show_mapped_badges && profile.get_binding(btn).is_some();
+    let is_mapped =
+        |btn: PhysicalButton| cfg.show_mapped_badges && profile.has_custom_mapping(btn);
 
     draw_trigger_cap(
         &p,
@@ -1571,7 +1572,9 @@ pub fn draw_dualsense_hero(
 
     if cfg.show_hud_badges {
         let right_tag = if let Some(hb) = hovered_btn {
-            if profile.get_binding(hb).is_some() {
+            if profile.get_macro(hb).is_some() {
+                format!("{} (Macro)", short_button_name(hb, cfg.prompt_glyphs))
+            } else if profile.get_binding(hb).is_some() {
                 format!("{} (Mapped)", short_button_name(hb, cfg.prompt_glyphs))
             } else {
                 format!("{} (Click to remap)", short_button_name(hb, cfg.prompt_glyphs))

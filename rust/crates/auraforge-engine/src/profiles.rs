@@ -199,6 +199,202 @@ impl ButtonBinding {
     }
 }
 
+/// FIX #70: Multi-Track Macro Timeline playback modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MacroPlayMode {
+    #[default]
+    OnceOnPress,
+    LoopWhileHeld,
+    ToggleLoop,
+}
+
+impl MacroPlayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OnceOnPress => "Play Once",
+            Self::LoopWhileHeld => "Loop While Held",
+            Self::ToggleLoop => "Toggle Loop",
+        }
+    }
+}
+
+/// FIX #70: Parallel lane assignment on the 3-track macro timeline canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MacroTrackKind {
+    Gamepad,
+    KeyboardMouse,
+    HapticCue,
+}
+
+impl MacroTrackKind {
+    pub const ALL: [MacroTrackKind; 3] = [
+        Self::Gamepad,
+        Self::KeyboardMouse,
+        Self::HapticCue,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gamepad => "Gamepad",
+            Self::KeyboardMouse => "Key / Mouse",
+            Self::HapticCue => "Haptic Cue",
+        }
+    }
+}
+
+/// FIX #70: Timed action executed during a macro block's `[start_ms .. start_ms + duration_ms)` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MacroEventAction {
+    GamepadButton(PhysicalButton),
+    Keyboard(KeyTarget),
+    MouseClick(MouseButton),
+    RumbleCue { strength_pct: u8 },
+}
+
+impl MacroEventAction {
+    pub fn track(self) -> MacroTrackKind {
+        match self {
+            Self::GamepadButton(_) => MacroTrackKind::Gamepad,
+            Self::Keyboard(_) | Self::MouseClick(_) => MacroTrackKind::KeyboardMouse,
+            Self::RumbleCue { .. } => MacroTrackKind::HapticCue,
+        }
+    }
+
+    pub fn short_label(self) -> String {
+        match self {
+            Self::GamepadButton(b) => b.id_str().to_string(),
+            Self::Keyboard(k) => format!("Key {k:?}"),
+            Self::MouseClick(MouseButton::Left) => "Mouse L".to_string(),
+            Self::MouseClick(MouseButton::Right) => "Mouse R".to_string(),
+            Self::MouseClick(MouseButton::Middle) => "Mouse M".to_string(),
+            Self::RumbleCue { strength_pct } => format!("Rumble {}%", strength_pct.clamp(10, 100)),
+        }
+    }
+
+    pub fn catalog() -> Vec<MacroEventAction> {
+        vec![
+            Self::GamepadButton(PhysicalButton::Cross),
+            Self::GamepadButton(PhysicalButton::Circle),
+            Self::GamepadButton(PhysicalButton::Square),
+            Self::GamepadButton(PhysicalButton::Triangle),
+            Self::GamepadButton(PhysicalButton::L1),
+            Self::GamepadButton(PhysicalButton::R1),
+            Self::GamepadButton(PhysicalButton::L2),
+            Self::GamepadButton(PhysicalButton::R2),
+            Self::GamepadButton(PhysicalButton::L3),
+            Self::GamepadButton(PhysicalButton::R3),
+            Self::GamepadButton(PhysicalButton::DUp),
+            Self::GamepadButton(PhysicalButton::DDown),
+            Self::GamepadButton(PhysicalButton::DLeft),
+            Self::GamepadButton(PhysicalButton::DRight),
+            Self::Keyboard(KeyTarget::Space),
+            Self::Keyboard(KeyTarget::Shift),
+            Self::Keyboard(KeyTarget::Ctrl),
+            Self::Keyboard(KeyTarget::W),
+            Self::Keyboard(KeyTarget::E),
+            Self::Keyboard(KeyTarget::R),
+            Self::Keyboard(KeyTarget::F),
+            Self::Keyboard(KeyTarget::Tab),
+            Self::Keyboard(KeyTarget::Esc),
+            Self::MouseClick(MouseButton::Left),
+            Self::MouseClick(MouseButton::Right),
+            Self::MouseClick(MouseButton::Middle),
+            Self::RumbleCue { strength_pct: 75 },
+        ]
+    }
+}
+
+/// FIX #70: One timed block on a multi-track macro timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroTrackEvent {
+    pub action: MacroEventAction,
+    pub start_ms: u32,
+    pub duration_ms: u32,
+}
+
+impl MacroTrackEvent {
+    pub fn end_ms(&self) -> u32 {
+        self.start_ms.saturating_add(self.duration_ms.max(10))
+    }
+}
+
+/// FIX #70: Complete multi-track macro timeline attached to a physical controller button.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MacroTimeline {
+    pub name: String,
+    pub play_mode: MacroPlayMode,
+    pub loop_gap_ms: u32,
+    pub events: Vec<MacroTrackEvent>,
+}
+
+impl MacroTimeline {
+    pub fn total_duration_ms(&self) -> u32 {
+        self.events.iter().map(MacroTrackEvent::end_ms).max().unwrap_or(0)
+    }
+
+    pub fn cycle_period_ms(&self) -> u32 {
+        self.total_duration_ms()
+            .saturating_add(self.loop_gap_ms)
+            .max(10)
+    }
+
+    pub fn preset_quick_scope() -> Self {
+        Self {
+            name: "Quick-Scope + Cue".to_string(),
+            play_mode: MacroPlayMode::OnceOnPress,
+            loop_gap_ms: 80,
+            events: vec![
+                MacroTrackEvent {
+                    action: MacroEventAction::GamepadButton(PhysicalButton::L2),
+                    start_ms: 0,
+                    duration_ms: 320,
+                },
+                MacroTrackEvent {
+                    action: MacroEventAction::GamepadButton(PhysicalButton::R2),
+                    start_ms: 160,
+                    duration_ms: 90,
+                },
+                MacroTrackEvent {
+                    action: MacroEventAction::RumbleCue { strength_pct: 75 },
+                    start_ms: 160,
+                    duration_ms: 70,
+                },
+            ],
+        }
+    }
+
+    pub fn preset_slide_jump() -> Self {
+        Self {
+            name: "Sprint Slide-Jump".to_string(),
+            play_mode: MacroPlayMode::OnceOnPress,
+            loop_gap_ms: 100,
+            events: vec![
+                MacroTrackEvent {
+                    action: MacroEventAction::Keyboard(KeyTarget::Shift),
+                    start_ms: 0,
+                    duration_ms: 420,
+                },
+                MacroTrackEvent {
+                    action: MacroEventAction::Keyboard(KeyTarget::Ctrl),
+                    start_ms: 60,
+                    duration_ms: 160,
+                },
+                MacroTrackEvent {
+                    action: MacroEventAction::Keyboard(KeyTarget::Space),
+                    start_ms: 230,
+                    duration_ms: 110,
+                },
+                MacroTrackEvent {
+                    action: MacroEventAction::RumbleCue { strength_pct: 60 },
+                    start_ms: 230,
+                    duration_ms: 65,
+                },
+            ],
+        }
+    }
+}
+
 /// 6-Axis Gyroscope modes including Capacitive Touchpad-Touch Ratcheting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GyroMode {
@@ -423,6 +619,9 @@ pub struct ControllerProfile {
     /// Opt-in (#68): Auto-start virtual controller when a linked game opens and stop it when it exits.
     #[serde(default)]
     pub auto_start_virtual_pad_with_game: bool,
+    /// Opt-in (#70): Multi-track macro timelines keyed by `PhysicalButton::id_str()`.
+    #[serde(default)]
+    pub macros: BTreeMap<String, MacroTimeline>,
 }
 
 impl Default for ControllerProfile {
@@ -459,6 +658,7 @@ impl Default for ControllerProfile {
             linked_executables: Vec::new(),
             transport_preference: TransportPreference::Any,
             auto_start_virtual_pad_with_game: false,
+            macros: BTreeMap::new(),
         }
     }
 }
@@ -478,6 +678,26 @@ impl ControllerProfile {
 
     pub fn get_binding(&self, btn: PhysicalButton) -> Option<&ButtonBinding> {
         self.bindings.get(btn.id_str())
+    }
+
+    pub fn set_macro(&mut self, btn: PhysicalButton, timeline: Option<MacroTimeline>) {
+        let key = btn.id_str().to_string();
+        match timeline {
+            Some(tl) if !tl.events.is_empty() => {
+                self.macros.insert(key, tl);
+            }
+            _ => {
+                self.macros.remove(&key);
+            }
+        }
+    }
+
+    pub fn get_macro(&self, btn: PhysicalButton) -> Option<&MacroTimeline> {
+        self.macros.get(btn.id_str())
+    }
+
+    pub fn has_custom_mapping(&self, btn: PhysicalButton) -> bool {
+        self.get_binding(btn).is_some() || self.get_macro(btn).is_some()
     }
 
     pub fn matches_executable(&self, exe_filename: &str) -> bool {
